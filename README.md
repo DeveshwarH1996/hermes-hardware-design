@@ -16,6 +16,15 @@ The plugin does three things:
 Built for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Native
 KiCad 9 only — no cloud service, no account, no network access at runtime.
 
+## Try it, break it, improve it
+
+This is a young plugin built from one real project, and it will be wrong or
+incomplete somewhere. Please install it, point it at your own KiCad design, and
+say what it missed. Issues and PRs are welcome — especially new checks for
+defects you have actually hit, false positives that block legitimate work, and
+platform fixes. `CONTRIBUTING.md` has the setup, the tests to run, and a list of
+useful directions; the open issues include good starting points.
+
 ## Why this exists
 
 On the project that produced this plugin, independent review caught defects that
