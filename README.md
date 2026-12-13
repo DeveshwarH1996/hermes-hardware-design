@@ -175,6 +175,7 @@ tools.py                    verification logic and hooks
 skills/                     the two process skills
 tests/smoke_test.py         offline behaviour tests
 docs/lessons-learned.md     why these gates exist
+docs/team-automation.md     proposed event-driven multi-agent kanban workflow
 LICENSE                     MIT
 ```
 
