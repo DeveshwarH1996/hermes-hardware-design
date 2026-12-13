@@ -1,5 +1,7 @@
 # hardware-design — a Hermes Agent plugin for electronics design
 
+[![tests](https://github.com/DeveshwarH1996/hermes-hardware-design/actions/workflows/tests.yml/badge.svg)](https://github.com/DeveshwarH1996/hermes-hardware-design/actions/workflows/tests.yml)
+
 Process lessons from a real KiCad board build, packaged so the next design starts
 with them instead of rediscovering them.
 
