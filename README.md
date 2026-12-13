@@ -1,0 +1,172 @@
+# hardware-design — a Hermes Agent plugin for electronics design
+
+Process lessons from a real KiCad board build, packaged so the next design starts
+with them instead of rediscovering them.
+
+The plugin does three things:
+
+1. Ships two **skills** describing a requirements-first, independently reviewed
+   hardware design process.
+2. Adds a **`kicad_verify` tool** that runs ERC, DRC with schematic parity,
+   pcbnew geometry checks, and fabrication-package audits, returning measured
+   results instead of agent assurances.
+3. Registers **hooks** that stop fabrication exports from happening without a
+   fresh, recorded DRC + schematic-parity pass.
+
+Built for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Native
+KiCad 9 only — no cloud service, no account, no network access at runtime.
+
+## Why this exists
+
+On the project that produced this plugin, independent review caught defects that
+the implementers' own checks had passed: a USB port recessed behind the board
+edge, a 3D model intersecting the carrier, a signal trace 0.21 mm from a 5 V pad,
+vias sitting inside reflow pads, and header holes too small for standard pins.
+Most of those are not things DRC reports. The skills encode the process that
+caught them, and the tool and hook encode the checks that should never be
+skipped. See `docs/lessons-learned.md`.
+
+## Requirements
+
+- Hermes Agent with the native plugin system (`hermes plugins`).
+- KiCad 9 (`kicad-cli` on PATH) for the schematic/board gates.
+- A Python with KiCad bindings (`pcbnew`) for geometry checks — on Linux this is
+  usually `/usr/bin/python3` from the distribution's KiCad package. If it is
+  missing, DRC still runs and the geometry section reports that it is
+  unavailable instead of failing silently.
+- Python 3 for the plugin itself. No third-party Python dependencies.
+
+## Installation
+
+Clone into your Hermes plugins directory and enable:
+
+```bash
+git clone https://github.com/DeveshwarH1996/hermes-hardware-design.git \
+  ~/.hermes/plugins/hardware-design
+hermes plugins validate ~/.hermes/plugins/hardware-design
+hermes plugins enable hardware-design
+```
+
+Hooks become active immediately; the tool is available in new sessions. No
+gateway restart is required by this plugin, and it changes no Hermes settings.
+
+To update later: `git -C ~/.hermes/plugins/hardware-design pull`.
+
+## The `kicad_verify` tool
+
+```
+kicad_verify(mode="schematic", path="/path/to/project")
+kicad_verify(mode="board",     path="/path/to/project")
+kicad_verify(mode="package",   path="/path/to/project/fab",
+             exclude_refs=["A1", "U1", "U2"])
+```
+
+`path` may be a project directory or the design file itself for the first two
+modes; for `package` it is the fabrication directory (or its zip).
+
+### schematic
+
+Runs `kicad-cli sch erc --format json --severity-all` and returns the violation
+count, counts by rule type, and the report path.
+
+### board
+
+Runs `kicad-cli pcb drc --format json --severity-all --schematic-parity` and
+returns violations, unconnected items and parity issues, plus a pcbnew probe:
+footprint/track/via counts (from the PCB API, never from grepping the file), via
+sizes, and every zone's net, layers, fill state and filled area.
+
+A clean result is recorded as a **release gate** for that board, keyed to the
+file's modification time. Pass `record_gate: false` to check without recording.
+
+### package
+
+Audits a fabrication directory: required documentation, Gerber and drill
+presence, BOM/CPL presence, placeholder part numbers (`TBD`, `TBC`,
+`PLACEHOLDER`), excluded references in assembly outputs, and whether the zip
+matches the directory byte-for-byte.
+
+`exclude_refs` lists owner-installed modules that must not appear in the
+assembly BOM or CPL. Board-only `MH*` and `FID*` items are always excluded.
+`N/A` is deliberately not treated as a placeholder, because it is legitimate for
+owner-supplied parts.
+
+## The export gate
+
+`pre_tool_call` watches terminal commands for:
+
+```
+kicad-cli pcb export gerbers|gerber|drill|pos|ipc2581
+```
+
+If the board has no recorded clean DRC+parity pass **after its last
+modification**, the call is escalated for human approval with instructions to
+re-fill zones and verify first. In a non-interactive session this fails closed,
+so an unattended agent cannot export unverified fabrication data.
+
+`post_tool_call` records clean DRC runs automatically, so the normal workflow
+of "verify, then export" passes straight through.
+
+Deliberate bypass: set `KICAD_SKIP_RELEASE_GATE=1` when you have verified the
+design manually and do not want the gate. It is an escape hatch, not a default.
+
+## The skills
+
+After enabling, load them with:
+
+```
+skill_view("hardware-design:hardware-design-process")
+skill_view("hardware-design:kicad-release-gates")
+```
+
+- **hardware-design-process** — requirements before drawing (exact purchased
+  modules, mechanical drawings, connector and antenna constraints, assembly
+  split, environment), delegation rules for agents sharing design files,
+  independent review, and honest status language.
+- **kicad-release-gates** — the physical checks DRC does not perform: port-face
+  clearance, antenna keep-outs including copper under the antenna, side/front
+  model inspection, pin-to-hole fit, via-to-pad clearance, paste and tenting,
+  and the fabrication-package audit.
+
+Plugin skills are read-only and namespaced, so they do not collide with your
+own skills.
+
+## Development
+
+```bash
+hermes plugins validate .     # manifest, registrations, collisions, security scan
+hermes plugins doctor .       # real discovery + register() in an isolated home
+python3 tests/smoke_test.py   # hook and package-audit behaviour, no KiCad needed
+```
+
+For a live check against a real project, call `kicad_verify` in each mode and
+read the measured results rather than trusting the summary.
+
+## Limitations
+
+- The tool reports findings; it does not fix them, and it never suppresses
+  ERC/DRC rules.
+- Geometry checks need a Python with `pcbnew`; without it you get DRC plus an
+  explicit "probe unavailable" note.
+- The export gate observes terminal commands. It cannot see exports performed
+  through the KiCad GUI, and it is not a substitute for an independent design
+  review.
+- The package audit checks consistency and exclusions. It does not prove a
+  footprint matches a datasheet, that a plug fits, or that an enclosure works.
+  Those are in the skills because they require judgement and measurement.
+
+## Repository layout
+
+```
+plugin.yaml                 manifest
+__init__.py                 skill/tool/hook registration
+tools.py                    verification logic and hooks
+skills/                     the two process skills
+tests/smoke_test.py         offline behaviour tests
+docs/lessons-learned.md     why these gates exist
+LICENSE                     MIT
+```
+
+## License
+
+MIT — see `LICENSE`.

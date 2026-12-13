@@ -1,0 +1,9 @@
+name: hardware-design
+version: 0.1.0
+description: Multi-agent electronics design workflow — requirements-first skills, a KiCad verification tool, and a release gate before fabrication exports.
+author: Devesh + Hermes
+provides_tools:
+  - kicad_verify
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
