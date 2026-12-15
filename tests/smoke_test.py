@@ -154,7 +154,22 @@ def test_geometry_probe(tmp):
     check("both interpreters are tried, each in isolated mode",
           [c[:4] for c in calls] == [["/usr/bin/python3", "-I", "-c", tools.PCBNEW_PROBE],
                                      ["python3", "-I", "-c", tools.PCBNEW_PROBE]])
-    check("missing pcbnew degrades honestly", "error" in result)
+    check("the failure names each interpreter tried and why it failed",
+          result["error"].startswith("pcbnew probe unavailable")
+          and [a["python"] for a in result["attempts"]] == ["/usr/bin/python3", "python3"]
+          and all("No module named 'pcbnew'" in a["stderr"] for a in result["attempts"]))
+    check("a missing module gets a hint about isolated mode", "PYTHONPATH" in result["hint"])
+
+    def missing_interpreter(cmd, cwd=None, timeout=300):
+        raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+    tools._run = missing_interpreter
+    try:
+        result = tools.board_geometry(board)
+    finally:
+        tools._run = real_run
+    check("a missing interpreter is reported instead of hidden",
+          "FileNotFoundError" in result["attempts"][0]["error"] and "hint" not in result)
 
 
 FAKE_PCBNEW_MARKER = "FAKE_PCBNEW_IMPORTED"

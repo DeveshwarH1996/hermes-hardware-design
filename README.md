@@ -157,8 +157,15 @@ read the measured results rather than trusting the summary.
 
 - The tool reports findings; it does not fix them, and it never suppresses
   ERC/DRC rules.
-- Geometry checks need a Python with `pcbnew`; without it you get DRC plus an
-  explicit "probe unavailable" note.
+- Geometry checks need a Python that can import `pcbnew`. The plugin tries
+  `/usr/bin/python3` and then `python3` from `PATH`, each in isolated mode
+  (`-I`), and writes no script file. Isolated mode ignores `PYTHONPATH` and
+  the user site directory, so these installs are not found: KiCad nightly or
+  a self-built KiCad that relies on `PYTHONPATH`, and `pcbnew` installed under
+  `~/.local`. KiCad's bundled Python on macOS and Windows is not tried either,
+  so the geometry check is not supported there (issue #2). In every such case
+  you still get DRC plus an explicit "probe unavailable" note that lists each
+  interpreter tried and why it failed.
 - The export gate observes terminal commands. It cannot see exports performed
   through the KiCad GUI, and it is not a substitute for an independent design
   review.
