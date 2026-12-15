@@ -178,12 +178,17 @@ print(json.dumps({
 '''
 
 
-def board_geometry(pcb):
-    script = Path(os.environ.get("TMPDIR", "/tmp")) / "hardware_design_probe.py"
-    script.write_text(PCBNEW_PROBE)
-    for python in ("/usr/bin/python3", "python3"):
+PCBNEW_PYTHONS = ("/usr/bin/python3", "python3")
+
+
+def board_geometry(pcb, pythons=PCBNEW_PYTHONS):
+    # The probe text is passed on the interpreter's command line in isolated
+    # mode (`-I`: no PYTHON* variables, no user site-packages, no working or
+    # script directory on the import path). No script file is written, so no
+    # other user can pre-create or swap the file that runs.
+    for python in pythons:
         try:
-            code, stdout, stderr = _run([python, str(script), str(pcb)], timeout=120)
+            code, stdout, stderr = _run([python, "-I", "-c", PCBNEW_PROBE, str(pcb)], timeout=120)
             if code == 0:
                 return json.loads(stdout.strip().splitlines()[-1])
         except Exception:

@@ -114,10 +114,105 @@ def test_package_audit(tmp):
     check("placeholder MPN is flagged", any("placeholder" in p for p in result["problems"]))
 
 
+def test_geometry_probe(tmp):
+    calls = []
+    payload = json.dumps({"footprints": 4, "tracks": 9, "vias": 2, "via_sizes": [], "zones": []})
+
+    def fake_run(cmd, cwd=None, timeout=300):
+        calls.append(cmd)
+        return 0, "KiCad notice\n" + payload, ""
+
+    board = tmp / "demo.kicad_pcb"
+    real_run, real_tmpdir = tools._run, os.environ.get("TMPDIR")
+    shared = tmp / "shared-tmp"
+    shared.mkdir()
+    os.environ["TMPDIR"] = str(shared)  # the directory the old probe wrote its script into
+    tools._run = fake_run
+    try:
+        result = tools.board_geometry(board)
+        check("probe goes on the command line in isolated mode",
+              calls == [["/usr/bin/python3", "-I", "-c", tools.PCBNEW_PROBE, str(board)]])
+        check("probe output parsed", result["vias"] == 2)
+        check("no script written to the shared temp directory", not any(shared.iterdir()))
+    finally:
+        tools._run = real_run
+        if real_tmpdir is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = real_tmpdir
+
+    def failing_run(cmd, cwd=None, timeout=300):
+        calls.append(cmd)
+        return 1, "", "No module named 'pcbnew'"
+
+    calls.clear()
+    tools._run = failing_run
+    try:
+        result = tools.board_geometry(board)
+    finally:
+        tools._run = real_run
+    check("both interpreters are tried, each in isolated mode",
+          [c[:4] for c in calls] == [["/usr/bin/python3", "-I", "-c", tools.PCBNEW_PROBE],
+                                     ["python3", "-I", "-c", tools.PCBNEW_PROBE]])
+    check("missing pcbnew degrades honestly", "error" in result)
+
+
+FAKE_PCBNEW_MARKER = "FAKE_PCBNEW_IMPORTED"
+
+
+def test_probe_isolation(tmp):
+    """Run a real interpreter with a fake pcbnew.py planted nearby: isolated
+    mode must not import it. A control run without -I must import it, which
+    proves the check can fail."""
+    fake_dir = tmp / "fake-pcbnew"
+    fake_dir.mkdir()
+    (fake_dir / "pcbnew.py").write_text(f"print({FAKE_PCBNEW_MARKER!r})\nraise SystemExit(7)\n")
+    board = fake_dir / "demo.kicad_pcb"
+    board.write_text("(kicad_pcb)\n")
+    seen = []
+    real_run = tools._run
+
+    def recording_run(cmd, cwd=None, timeout=300):
+        out = real_run(cmd, cwd=cwd, timeout=timeout)
+        seen.append((cmd, out))
+        return out
+
+    real_cwd, real_path = os.getcwd(), os.environ.get("PYTHONPATH")
+    tools._run = recording_run
+    try:
+        for placement in ("working directory", "PYTHONPATH"):
+            os.environ.pop("PYTHONPATH", None)
+            os.chdir(fake_dir if placement == "working directory" else tmp)
+            if placement == "PYTHONPATH":
+                os.environ["PYTHONPATH"] = str(fake_dir)
+            seen.clear()
+            tools.board_geometry(board, pythons=[sys.executable])
+            probe = [out for cmd, out in seen if cmd[1:3] == ["-I", "-c"]]
+            text = "".join(stdout + err for _code, stdout, err in probe)
+            check(f"isolated mode ignores a fake pcbnew.py on the {placement}",
+                  len(probe) == 1 and FAKE_PCBNEW_MARKER not in text)
+            if placement == "working directory":
+                check("no bytecode cache written for the fake pcbnew.py",
+                      not (fake_dir / "__pycache__").exists())
+            code, stdout, _stderr = real_run(
+                [sys.executable, "-c", tools.PCBNEW_PROBE, str(board)], timeout=120)
+            check(f"control: without -I the fake pcbnew.py on the {placement} is imported",
+                  code == 7 and FAKE_PCBNEW_MARKER in stdout)
+    finally:
+        os.chdir(real_cwd)
+        tools._run = real_run
+        if real_path is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = real_path
+
+
 def main():
     tmp = Path(_tmp)
     test_export_gate(tmp)
     test_package_audit(tmp)
+    test_geometry_probe(tmp)
+    test_probe_isolation(tmp)
     print()
     if failures:
         print(f"{len(failures)} test(s) failed: {failures}")
