@@ -47,6 +47,46 @@ skipped. See `docs/lessons-learned.md`.
   unavailable instead of failing silently.
 - Python 3 for the plugin itself. No third-party Python dependencies.
 
+## Known limitations
+
+Read this before installing, so you know what to expect from your KiCad
+setup.
+
+### Which KiCad setups work
+
+The plugin runs `kicad-cli` from `PATH`. For geometry checks it tries
+`/usr/bin/python3` and then `python3` from `PATH`, each in isolated mode, and it
+writes no script file.
+
+| Your setup | What does not work | What still works |
+| --- | --- | --- |
+| Linux with the distribution's KiCad 9 package | Nothing known. This is the setup the plugin was built and tested on. | All checks. |
+| Nightly or self-built KiCad, or `pcbnew` reachable only through `PYTHONPATH` | The geometry check reports "probe unavailable", because isolated mode ignores `PYTHONPATH`. | ERC, DRC with schematic parity and the package audit, as long as `kicad-cli` is on `PATH`. |
+| `pcbnew` installed under `~/.local` | The same, because isolated mode skips the user site directory. | The same. |
+| More than one KiCad build installed | The plugin does not compare the Python bindings with `kicad-cli`, so the geometry numbers can come from a different build than the DRC run. | All checks run. Compare the two versions yourself. |
+| macOS or Windows | KiCad normally does not put `kicad-cli` on `PATH`, so the tool is not offered until you add it. The geometry check does not work, because the Python bundled with KiCad is not tried. Neither system has been tested by this project. | The skills and the export gate. The other checks should work once `kicad-cli` is on `PATH`, but that is untested. |
+| Flatpak KiCad | `kicad-cli` is not on the host `PATH`, so the tool is not offered. Other packaged installs such as Snap are untested. | The skills and the export gate. |
+
+In every case the two skills load and the export gate still runs. It asks
+for approval before any fabrication export that has no clean DRC run on
+record.
+
+Support for the setups above is being investigated, and there is no release
+date yet. Two changes are being looked at, tracked in issue #2: finding the
+Python that ships with KiCad, and accepting an explicit path to the `pcbnew`
+bindings.
+
+### What the checks do not cover
+
+- The tool reports findings; it does not fix them, and it never suppresses
+  ERC/DRC rules.
+- The export gate observes terminal commands. It cannot see exports performed
+  through the KiCad GUI, and it is not a substitute for an independent design
+  review.
+- The package audit checks consistency and exclusions. It does not prove a
+  footprint matches a datasheet, that a plug fits, or that an enclosure works.
+  Those are in the skills because they require judgement and measurement.
+
 ## Installation
 
 Clone into your Hermes plugins directory and enable:
@@ -152,19 +192,6 @@ python3 tests/smoke_test.py   # hook and package-audit behaviour, no KiCad neede
 
 For a live check against a real project, call `kicad_verify` in each mode and
 read the measured results rather than trusting the summary.
-
-## Limitations
-
-- The tool reports findings; it does not fix them, and it never suppresses
-  ERC/DRC rules.
-- Geometry checks need a Python with `pcbnew`; without it you get DRC plus an
-  explicit "probe unavailable" note.
-- The export gate observes terminal commands. It cannot see exports performed
-  through the KiCad GUI, and it is not a substitute for an independent design
-  review.
-- The package audit checks consistency and exclusions. It does not prove a
-  footprint matches a datasheet, that a plug fits, or that an enclosure works.
-  Those are in the skills because they require judgement and measurement.
 
 ## Repository layout
 

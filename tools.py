@@ -178,17 +178,33 @@ print(json.dumps({
 '''
 
 
-def board_geometry(pcb):
-    script = Path(os.environ.get("TMPDIR", "/tmp")) / "hardware_design_probe.py"
-    script.write_text(PCBNEW_PROBE)
-    for python in ("/usr/bin/python3", "python3"):
+PCBNEW_PYTHONS = ("/usr/bin/python3", "python3")
+
+
+def board_geometry(pcb, pythons=PCBNEW_PYTHONS):
+    # The probe text is passed on the interpreter's command line in isolated
+    # mode (`-I`: no PYTHON* variables, no user site-packages, no working or
+    # script directory on the import path). No script file is written, so no
+    # other user can pre-create or swap the file that runs.
+    attempts = []
+    for python in pythons:
         try:
-            code, stdout, stderr = _run([python, str(script), str(pcb)], timeout=120)
+            code, stdout, stderr = _run([python, "-I", "-c", PCBNEW_PROBE, str(pcb)], timeout=120)
             if code == 0:
                 return json.loads(stdout.strip().splitlines()[-1])
-        except Exception:
-            continue
-    return {"error": "pcbnew probe unavailable (need a Python with KiCad bindings)"}
+            attempts.append({"python": python, "exit_code": code, "stderr": stderr.strip()[-300:]})
+        except Exception as exc:  # interpreter missing, timed out, or output was not JSON
+            attempts.append({"python": python, "error": f"{type(exc).__name__}: {exc}"[:300]})
+    result = {
+        "error": "pcbnew probe unavailable (need a Python with KiCad bindings)",
+        "attempts": attempts,
+    }
+    if any("No module named" in a.get("stderr", "") + a.get("error", "") for a in attempts):
+        result["hint"] = (
+            "Each interpreter ran in isolated mode (-I), which ignores PYTHONPATH and the user "
+            "site directory. A pcbnew installed only there is not found."
+        )
+    return result
 
 
 def verify_board(path, record=True):
