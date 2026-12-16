@@ -6,7 +6,9 @@ Read this before changing anything. It is the standing context for whoever
 ## Where things live
 
 - Public repo: https://github.com/DeveshwarH1996/hermes-hardware-design
-- Working clone / installed plugin: `~/.hermes/plugins/hardware-design`
+- Working clone / installed plugin: `~/.hermes/profiles/hardware-design/plugins/hardware-design`
+  (the copy inside the `hardware-design` profile; the default profile's
+  `~/.hermes/plugins` folder holds no copy of this plugin)
 - Catalog entry PR: https://github.com/NousResearch/hermes-agent/pull/169002
   (adds `plugin-catalog/hardware-design.yaml`, pinned to an exact commit)
 
