@@ -27,6 +27,18 @@ defects you have actually hit, false positives that block legitimate work, and
 platform fixes. `CONTRIBUTING.md` has the setup, the tests to run, and a list of
 useful directions; the open issues include good starting points.
 
+## The board behind this plugin
+
+This plugin was built from a real KiCad 9 project, a board called
+`pico_mmwave`. The design files are private; only these renders are published.
+
+![3D render of the pico_mmwave board](docs/images/pico-mmwave-3d.jpg)
+
+Top and bottom views:
+
+<img src="docs/images/pico-mmwave-top.jpg" alt="Top view of the pico_mmwave board" width="49%">
+<img src="docs/images/pico-mmwave-bottom.jpg" alt="Bottom view of the pico_mmwave board" width="49%">
+
 ## Why this exists
 
 On the project that produced this plugin, independent review caught defects that
