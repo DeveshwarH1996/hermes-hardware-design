@@ -145,23 +145,32 @@ owner-supplied parts.
 The audit also parses the fabrication outputs themselves:
 
 - **Drill files:** plated and non-plated holes are counted separately, with
-  slots, via drill sizes and the smallest plated hole. A via drill size on the
-  board that has no matching drill tool is reported.
+  slots, via drill sizes and the smallest hole of each kind. A via drill size on
+  the board that has no matching plated drill tool is a problem.
 - **Paste layers:** aperture and flash counts per side, and the smallest
-  aperture. With the board, the audit reports paste under a hand-soldered module
-  (`exclude_refs`) and a missing paste aperture under a connector listed in
-  `pin_in_paste_refs`.
+  aperture. With the board, the audit looks for paste on the pads of the modules
+  you name and on the pads of the connectors you name.
 - **Mask layers:** how many vias are exposed, meaning not covered by solder
-  mask, on each side, with their positions. An exposed via under a
-  hand-soldered module is reported.
+  mask, on each side, with their positions.
+
+Three lists carry the outcome:
+
+- `problems` are rule violations the audit was asked to enforce: a via drill
+  size with no drill tool, no paste on a pad of a connector listed in
+  `pin_in_paste_refs` (through-hole pads included), or paste on a pad of a
+  module listed in `no_paste_refs`.
+- `warnings` are measurements that may also be a deliberate choice: paste or
+  an exposed via under a module listed in `exclude_refs`.
+- `not_checked` lists every file or check that could not be done, with its
+  reason. The result's `complete` field is then `false`. A file the parser does
+  not understand lands there. It never counts as a defect.
 
 The position checks need the board the outputs came from and a Python with
 `pcbnew`. Pass it with `board=<file>`; without it, a board next to the fab
 directory is used. When the board cannot be read, the layers are still measured
-and the position checks are reported as skipped. A file that cannot be parsed
-is reported with the reason and never guessed. Positions follow KiCad's export
-convention, where Y is negated. If no aperture lines up with a board position,
-the position checks are skipped and reported as such.
+and the position checks appear under `not_checked`. KiCad's export convention
+negates Y. If fewer than half of the apertures line up with board positions, the
+positions are not compared and the result says so.
 
 ## The export gate
 

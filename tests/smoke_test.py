@@ -228,17 +228,24 @@ def test_probe_isolation(tmp):
 
 FAKE_BOARD = {
     "pads": [
-        {"ref": "U1", "pad": "1", "x": 15, "y": 20, "w": 1, "h": 1, "rot": 0, "attr": "smd", "layer": "F.Cu"},
-        {"ref": "U1", "pad": "2", "x": 25, "y": 20, "w": 1, "h": 1, "rot": 0, "attr": "smd", "layer": "F.Cu"},
-        {"ref": "J1", "pad": "1", "x": 10, "y": 20, "w": 1, "h": 1, "rot": 0, "attr": "smd", "layer": "F.Cu"},
-        {"ref": "J1", "pad": "2", "x": 35, "y": 20, "w": 1, "h": 1, "rot": 0, "attr": "smd", "layer": "F.Cu"},
-        {"ref": "MH1", "pad": "", "x": 1, "y": 1, "w": 3.2, "h": 3.2, "rot": 0, "attr": "np_thru_hole", "layer": None},
+        {"ref": "U1", "pad": "1", "side": "front", "x": 15, "y": 20, "w": 1, "h": 1, "rot": 0,
+         "attr": "smd", "layer": "F.Cu"},
+        {"ref": "U1", "pad": "2", "side": "front", "x": 25, "y": 20, "w": 1, "h": 1, "rot": 0,
+         "attr": "smd", "layer": "F.Cu"},
+        {"ref": "J1", "pad": "1", "side": "front", "x": 10, "y": 20, "w": 1, "h": 1, "rot": 0,
+         "attr": "smd", "layer": "F.Cu"},
+        # A through-hole pad: pin-in-paste connectors are through-hole.
+        {"ref": "J1", "pad": "2", "side": "front", "x": 35, "y": 20, "w": 2, "h": 2, "rot": 0,
+         "attr": "thru_hole", "layer": None},
+        {"ref": "MH1", "pad": "", "side": "front", "x": 1, "y": 1, "w": 3.2, "h": 3.2, "rot": 0,
+         "attr": "np_thru_hole", "layer": None},
     ],
     "vias": [
-        {"x": 30, "y": 30, "size": 0.6, "drill": 0.3, "mask_sides": ["front", "back"]},
-        {"x": 5, "y": 5, "size": 0.6, "drill": 0.4, "mask_sides": ["front", "back"]},
+        {"x": 30, "y": 30, "size": 0.6, "drill": 0.3, "mask_sides": ["front", "back"],
+         "inside": ["U1"], "in_pads": []},
+        {"x": 5, "y": 5, "size": 0.6, "drill": 0.4, "mask_sides": ["front", "back"], "inside": [], "in_pads": []},
     ],
-    "courtyards": {"U1": [14, 19, 31, 31], "J1": [9, 19, 36, 21]},
+    "courtyard_errors": {},
 }
 
 DRILL_PTH = """M48
@@ -263,6 +270,27 @@ X20.000Y-12.000G85X22.000Y-12.000
 M30
 """
 
+# A plated and a non-plated tool in one file, as written when the two drill
+# files are merged.
+DRILL_MERGED = """M48
+; DRILL file {KiCad 9.0.9} date 2026-01-01T00:00:00-0500
+; FORMAT={-:-/ absolute / metric / decimal}
+; #@! TF.FileFunction,MixedPlating,1,2,PTH
+METRIC
+; #@! TA.AperFunction,Plated,PTH,ViaDrill
+T1C0.300
+; #@! TA.AperFunction,NonPlated,NPTH,ComponentDrill
+T2C3.200
+%
+G90
+G05
+T1
+X10.000Y-5.000
+T2
+X1.0Y1.0
+M30
+"""
+
 # The first flash follows an attribute block directly: a parser that splits on
 # "*" alone loses that flash.
 PASTE_GERBER = """%TF.FileFunction,Paste,Top*%
@@ -270,6 +298,8 @@ PASTE_GERBER = """%TF.FileFunction,Paste,Top*%
 %MOMM*%
 %ADD10C,1.000*%
 %ADD11R,1.500X0.900*%
+%ADD12FreePoly0,0.000000*%
+%ADD13RoundRect,0.200000X-0.200000X-0.275000X0.200000X-0.275000X0.200000X0.275000X-0.200000X0.275000X0*%
 %TO.C,J1*%
 D10*
 X10000000Y-20000000D03*
@@ -301,9 +331,17 @@ def test_layer_parsers():
     check("drill file parses with units, plating and holes",
           drill["parsed"] and drill["units"] == "mm" and drill["plated"] is True
           and drill["holes"] == 3 and drill["slots"] == 1)
-    check("drill tools carry size, function and hit count",
-          [(t["diameter_mm"], t["function"], t["hits"], t["slots"]) for t in drill["tools"]]
-          == [(0.3, "ViaDrill", 2, 0), (1.0, "ComponentDrill", 1, 1)])
+    check("drill tools carry size, function, plating and hit count",
+          [(t["diameter_mm"], t["function"], t["plated"], t["hits"], t["slots"]) for t in drill["tools"]]
+          == [(0.3, "ViaDrill", True, 2, 0), (1.0, "ComponentDrill", True, 1, 1)])
+    merged = layer.parse_drill(DRILL_MERGED)
+    check("a merged drill file takes plating from each tool",
+          merged["parsed"] and merged["plated"] is None
+          and [(t["diameter_mm"], t["plated"], t["hits"]) for t in merged["tools"]]
+          == [(0.3, True, 1), (3.2, False, 1)])
+    unmarked = layer.parse_drill("M48\nMETRIC\nT1C0.900\n%\nT1\nX1.0Y1.0\n")
+    check("plating stays unknown when nothing marks it", unmarked["parsed"] and unmarked["plated"] is None
+          and unmarked["tools"][0]["plated"] is None)
     check("drill with no units is reported, not guessed",
           layer.parse_drill("M48\nT1C0.900\n%\nT1\nX1.0Y1.0\n")["reason"].startswith("the header"))
     check("drill with unclear zero handling is reported, not guessed",
@@ -311,8 +349,28 @@ def test_layer_parsers():
     check("drill with omitted zeros but no digit count is reported, not guessed",
           layer.parse_drill("M48\n; FORMAT={-:-/ absolute / metric / suppress leading zeros}\nMETRIC\nT1C0.900\n%\nT1\nX1000Y1000\n")
           ["reason"].startswith("coordinates omit zeros"))
+    check("drill header may end with M95",
+          layer.parse_drill("M48\n; #@! TF.FileFunction,NonPlated,1,2,NPTH\nINCH,LZ\nT1C.0350\nM95\nT1\nX1.1Y1.1\n")
+          ["holes"] == 1)
+    routed = layer.parse_drill("M48\n; DRILL file {KiCad 9.0.9}\n; FORMAT={-:-/ absolute / metric / decimal}\n"
+                              "; #@! TF.FileFunction,Plated,1,2,PTH\nMETRIC\nT1C1.000\n%\nG90\nT1\n"
+                              "G00X10.0Y-5.0\nM15\nG01X22.0Y-5.0\nM16\nG05\nT1\nX3.0Y4.0\nM30\n")
+    check("route-mode slots are counted and their moves are not holes",
+          routed["parsed"] and routed["holes"] == 1 and routed["slots"] == 1)
+    modal = layer.parse_drill("M48\n; FORMAT={-:-/ absolute / metric / decimal}\nMETRIC\nT1C1.000\n%\n"
+                              "T1\nX10.000Y-5.000\nX12.500\nY-6.500\nM30\n")
+    check("a coordinate left out repeats the previous one", modal["parsed"] and modal["holes"] == 3)
+    check("a line that is not understood makes the count untrusted",
+          "not understood" in layer.parse_drill("M48\nMETRIC\nT1C1.000\n%\nT1\nX1.0Y1.0\nXYZ\n")["reason"])
+    check("a hole before any tool is chosen is not dropped silently",
+          "not understood" in layer.parse_drill("M48\nMETRIC\nT1C1.000\n%\nX1.0Y1.0\nM30\n")["reason"])
+    check("feed and speed before the size in a tool line",
+          layer.parse_drill("M48\nMETRIC\nT01F00S00C1.200\n%\nT01\nX1.0Y1.0\n")["tools"][0]["diameter_mm"] == 1.2)
+    check("a tool size that is not a number is reported",
+          "not a number" in layer.parse_drill("M48\n; FORMAT={-:-/ absolute / metric / decimal}\nMETRIC\nT1C1.2.3\n%\n")["reason"])
     check("zero suppression: leading", abs(layer._scaled_number("1000", 25.4, "leading", 2, 4) - 2.54) < 1e-9)
     check("zero suppression: trailing", abs(layer._scaled_number("1000", 25.4, "trailing", 2, 4) - 254.0) < 1e-9)
+    check("a zero coordinate is valid", layer._scaled_number("0", 25.4, "leading", 2, 4) == 0.0)
 
     paste = layer.parse_gerber(PASTE_GERBER)
     dark = [f for f in paste["flashes"] if not f["clear"]]
@@ -323,8 +381,22 @@ def test_layer_parsers():
           [(f["x"], f["y"]) for f in dark] == [(10.0, -20.0), (15.0, -20.0), (20.0, -25.0)])
     check("clear-polarity flash is marked and draws are counted",
           [f["clear"] for f in paste["flashes"]] == [False, False, False, True] and paste["draws"] == 1)
-    check("aperture sizes are read from primitives",
+    check("aperture sizes come from the primitives",
           paste["apertures"][10]["size_mm"] == [1.0, 1.0] and paste["apertures"][11]["size_mm"] == [1.5, 0.9])
+    check("KiCad's RoundRect macro is measured from its corners",
+          paste["apertures"][13]["size_mm"] == [0.8, 0.95])
+    check("other macros are reported as unmeasured, not guessed",
+          paste["apertures"][12]["shape"] == "FreePoly0" and paste["apertures"][12]["size_mm"] is None)
+    zero = layer.parse_gerber("%MOMM*%\n%FSLAX46Y46*%\n%ADD10C,1.000*%\nD10*\nX0Y0D03*\nM02*\n")
+    check("a zero coordinate does not make a layer unparsable", zero["parsed"] and zero["flashes"][0]["x"] == 0.0)
+    old = layer.parse_gerber("%MOMM*%\n%FSLAX46Y46*%\n%ADD10C,1.000*%\n%LPC*%\nG54D10*\nX1000000Y0D03*\n"
+                             "X2000000Y0D03*\n%LPD*%\nX3000000Y0D03*\nM02*\n")
+    check("old-style G54 selects and modal polarity",
+          [f["clear"] for f in old["flashes"]] == [True, True, False])
+    check("incremental coordinates are reported as unsupported",
+          "incremental" in layer.parse_gerber("%MOMM*%\n%FSLIX46Y46*%\nD10*\nM02*\n")["reason"])
+    regions = layer.parse_gerber("%MOMM*%\n%FSLAX46Y46*%\n%TF.FileFunction,Soldermask,Top*%\nG36*\nX10000000Y10000000D02*\nM02*\n")
+    check("regions are reported as unsupported", regions["parsed"] and regions["unsupported"] == ["regions (G36)"])
     check("Gerber without units is reported, not guessed",
           "units" in layer.parse_gerber("%TF.FileFunction,Paste,Top*%\nD03*\n")["reason"])
     check("layer role comes from the file function",
@@ -333,73 +405,149 @@ def test_layer_parsers():
     check("layer role falls back to the file name",
           layer.layer_role("board-B_Paste.gbr", {"file_function": "", "side": ""}) == "paste_back"
           and layer.layer_role("board-F_Cu.gbr", {"file_function": "", "side": ""}) is None)
+    check("a rotated pad uses its bounding box at any angle",
+          layer._pad_rect({"x": 0, "y": 0, "w": 2, "h": 1, "rot": 90})["x2"] == 0.5
+          and layer._pad_rect({"x": 0, "y": 0, "w": 2, "h": 1, "rot": 90})["y2"] == 1.0)
 
 
-def make_layer_fab(tmp, drill_text=DRILL_PTH):
+def make_layer_fab(tmp):
     fab = tmp / "layer-fab"
-    fab.mkdir()
+    fab.mkdir(parents=True)
     (fab / "README.md").write_text("demo")
-    (fab / "board-PTH.drl").write_text(drill_text)
+    (fab / "board-PTH.drl").write_text(DRILL_PTH)
     (fab / "board-F_Paste.gbr").write_text(PASTE_GERBER)
     (fab / "board-F_Mask.gbr").write_text(MASK_GERBER)
     (fab / "board-F_Cu.gbr").write_text("G04 copper layer is not audited*%\nM02*\n")
     return fab
 
 
-def test_layer_audit():
+def names_of(fab):
+    return sorted(p.name for p in fab.iterdir())
+
+
+def test_layer_audit(tmp):
     layer = tools.fab_layers
-    tmp = Path(_tmp) / f"layer-audit-{len(failures)}"
+    tmp = tmp / f"layer-audit-{len(failures)}"
     tmp.mkdir()
     fab = make_layer_fab(tmp)
-    names = sorted(p.name for p in fab.iterdir())
 
-    plain = layer.audit_layers(fab, names)
+    plain = layer.audit_layers(fab, names_of(fab))
     check("without board data the layers are still measured",
           plain["drills"]["holes_plated"] == 3 and plain["drills"]["via_drill_sizes_mm"] == [0.3]
           and plain["paste_layers"]["paste_front"]["flashes"] == 3
           and plain["mask_layers"]["mask_front"]["flashes"] == 1)
     check("without board data the position checks are said to be skipped",
-          plain["via_tenting"]["checked"] is False
-          and any("board data unavailable" in n for n in plain["notes"]))
-    check("copper layers are ignored", plain["problems"] == [])
+          plain["via_tenting"]["checked"] is False and plain["via_tenting"]["reason"] == "board data unavailable"
+          and plain["not_checked"] == [{"check": "paste and via positions",
+                                        "reason": "board data unavailable (pass the board file and a Python with pcbnew)"}])
+    check("smallest paste aperture uses the smaller side of each aperture",
+          plain["paste_layers"]["paste_front"]["smallest_aperture_mm"] == 0.9
+          and plain["paste_layers"]["paste_front"]["apertures_with_unknown_size"] == 1)
+    check("copper layers are ignored and nothing is invented",
+          plain["problems"] == [] and plain["warnings"] == [])
 
-    full = layer.audit_layers(fab, names, ["U1"], ["J1"], FAKE_BOARD)
+    full = layer.audit_layers(fab, names_of(fab), ["U1"], ["J1"], [], FAKE_BOARD)
     problems = "\n".join(full["problems"])
-    check("paste under a hand-soldered module is flagged",
-          "paste aperture under hand-soldered module U1 pad 1" in problems)
-    check("missing paste on a pin-in-paste connector is flagged",
+    warnings = "\n".join(full["warnings"])
+    check("missing paste on a pin-in-paste connector is a problem, through-hole pads included",
           "board-F_Paste.gbr: no paste aperture under connector J1 pad 2" in problems)
-    check("exposed via under a hand-soldered module is flagged",
-          "exposed via under hand-soldered module U1 at (30, 30) mm" in problems)
-    check("via drill with no matching drill tool is flagged",
+    check("via drill with no matching drill tool is a problem",
           "board has vias drilled 0.4 mm but no plated drill tool of that size" in problems)
-    check("only the four expected findings appear", len(full["problems"]) == 4)
+    check("only the two rule problems appear", len(full["problems"]) == 2)
+    check("paste under an excluded module is a warning, not a failure",
+          "paste aperture under module U1 on pad 1" in warnings)
+    check("exposed via under an excluded module is a warning",
+          "exposed via under module U1 at (30, 30) mm on the front side" in warnings)
+    check("a via inside a module's own pad is not reported under it",
+          not any("(15, 20)" in w for w in full["warnings"]))
+
+    enforced = layer.audit_layers(fab, names_of(fab), ["U1"], ["J1"], ["U1"], FAKE_BOARD)
+    check("paste under a module that must have none is a problem",
+          "paste aperture under module U1 on pad 1" in "\n".join(enforced["problems"])
+          and "paste aperture under module U1" not in "\n".join(enforced["warnings"]))
+
     tenting = full["via_tenting"]
     check("tenting counts vias and exposed vias",
           tenting["checked"] and tenting["vias"] == 2 and tenting["vias_exposed"] == 1
           and tenting["vias_exposed_front"] == 1 and tenting["vias_exposed_back"] == 0)
-    check("a missing mask side is said to be unchecked",
-          any("no back solder-mask layer in the package" in n for n in full["notes"]))
-    check("KiCad's negated Y in outputs is detected", tenting["y_is_negated_in_outputs"] is True)
     check("the tented via is not reported as exposed",
           "(5, 5)" not in tenting["exposed_via_positions"] and "(30, 30)" in tenting["exposed_via_positions"])
+    check("KiCad's negated Y in outputs is detected", tenting["y_is_negated_in_outputs"] is True)
+    check("a missing mask side is listed as not checked",
+          any(n["check"] == "via tenting on the back side" and n["reason"] == "no back solder-mask layer in the package"
+              for n in full["not_checked"]))
 
-    clean = layer.audit_layers(fab, names, [], [], dict(FAKE_BOARD, vias=[FAKE_BOARD["vias"][0]]))
-    check("nothing to flag when the modules and drill sizes match", clean["problems"] == [])
+    clean = layer.audit_layers(fab, names_of(fab), [], [], [], dict(FAKE_BOARD, vias=[FAKE_BOARD["vias"][0]]))
+    check("nothing to flag when the modules and drill sizes match",
+          clean["problems"] == [] and clean["warnings"] == [])
+
     (fab / "board-B_Mask.gbr").write_text(MASK_GERBER.replace("Soldermask,Top", "Soldermask,Bot"))
-    both = layer.audit_layers(fab, sorted(p.name for p in fab.iterdir()), ["U1"], [], FAKE_BOARD)
+    both = layer.audit_layers(fab, names_of(fab), ["U1"], [], [], FAKE_BOARD)
     check("tenting is checked on each side that has a mask layer",
           both["via_tenting"]["vias_exposed_back"] == 1
-          and not any("no back solder-mask layer" in n for n in both["notes"]))
+          and not any(n["check"] == "via tenting on the back side" for n in both["not_checked"]))
 
     (fab / "board-B_Paste.gbr").write_text("%TF.FileFunction,Paste,Bot*%\nD03*\n")
-    broken = layer.audit_layers(fab, sorted(p.name for p in fab.iterdir()))
-    check("an unparsable paste layer is reported with the reason",
-          any("board-B_Paste.gbr: Gerber not parsed" in p for p in broken["problems"]))
+    broken = layer.audit_layers(fab, names_of(fab), [], [], [], FAKE_BOARD)
+    check("a file the parser cannot read is listed as not checked, not as a defect",
+          not any(("Paste" in p or "parsed" in p) for p in broken["problems"])
+          and any(n["file"] == "board-B_Paste.gbr" and "units" in n["reason"] for n in broken["not_checked"]))
+
     (fab / "board-NPTH.drl").write_text(DRILL_PTH)
-    mixed = layer.audit_layers(fab, sorted(p.name for p in fab.iterdir()))
-    check("file name and header disagreeing on plating is flagged",
-          any("board-NPTH.drl: the file name says non-plated" in p for p in mixed["problems"]))
+    mixed = layer.audit_layers(fab, names_of(fab), [], [], [], dict(FAKE_BOARD, vias=[]))
+    check("file name and header disagreeing on plating is a note",
+          any("board-NPTH.drl: the file name says non-plated" in n for n in mixed["notes"]) and mixed["problems"] == [])
+
+    (fab / "board-NPTH.drl").unlink()
+    (fab / "board-DRILL.drl").write_text(DRILL_MERGED)
+    (fab / "board-PTH.drl").unlink()
+    merged = layer.audit_layers(fab, names_of(fab), [], [], [],
+                                dict(FAKE_BOARD, vias=[FAKE_BOARD["vias"][0]]))
+    check("a merged drill file is compared by its plated tools only",
+          merged["problems"] == [] and merged["drills"]["holes_plated"] == 1
+          and merged["drills"]["holes_non_plated"] == 1)
+    unmarked_board = dict(FAKE_BOARD, pads=[], vias=[])
+    unmarked_board["vias"] = [dict(FAKE_BOARD["vias"][0], inside=[], in_pads=[])]
+    (fab / "board-DRILL.drl").write_text("M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0\n")
+    unknown = layer.audit_layers(fab, names_of(fab), [], [], [], unmarked_board)
+    check("no comparison when no drill tool is marked plated",
+          unknown["problems"] == [] and any("no drill tool is marked plated" in n for n in unknown["notes"]))
+
+    fab2 = make_layer_fab(tmp.parent / f"layer-fab-shifted-{len(failures)}")
+    shifted = layer.audit_layers(fab2, names_of(fab2), ["U1"], ["J1"], [],
+                                 dict(FAKE_BOARD, pads=[dict(p, x=p["x"] + 100, y=p["y"] + 100) for p in FAKE_BOARD["pads"]],
+                                      vias=[]))
+    check("apertures that do not line up with the board skip the position checks",
+          shifted["via_tenting"]["checked"] is False and shifted["problems"] == [] and shifted["warnings"] == []
+          and any("line up with a board position" in n for n in shifted["notes"]))
+
+    one_hit = dict(FAKE_BOARD)
+    one_hit["pads"] = [dict(p, x=p["x"] + 100, y=p["y"] + 100) for p in FAKE_BOARD["pads"]]
+    # One pad moved back by chance: 1 of 4 apertures lines up.
+    one_hit["pads"][2]["x"], one_hit["pads"][2]["y"] = 10, 20
+    chance = layer.audit_layers(fab, names_of(fab), ["U1"], ["J1"], [], dict(one_hit, vias=[]))
+    check("a single coincidental match does not start the position checks",
+          chance["via_tenting"]["apertures_aligned"] == 1 and chance["via_tenting"]["checked"] is False
+          and chance["problems"] == [])
+
+    absent = layer.audit_layers(fab, names_of(fab), [], ["J9"], [], FAKE_BOARD)
+    check("a listed reference that is not on the board is noted",
+          absent["problems"] == [] and any("J9 is listed for pin-in-paste but has no pad" in n for n in absent["notes"]))
+    in_pad = dict(FAKE_BOARD)
+    in_pad["vias"] = [dict(FAKE_BOARD["vias"][0], inside=["U1"], in_pads=["U1"]), FAKE_BOARD["vias"][1]]
+    hidden = layer.audit_layers(fab, names_of(fab), ["U1"], [], [], in_pad)
+    check("a via in a module's own pad is not reported as exposed under it",
+          not any("exposed via under module" in w for w in hidden["warnings"]))
+    twice = dict(FAKE_BOARD)
+    twice["pads"] = [p for p in FAKE_BOARD["pads"] if not (p["ref"] == "J1" and p["pad"] == "1")]
+    twice["pads"] += [{"ref": "J1", "pad": "S1", "side": "front", "x": 10, "y": 20, "w": 1, "h": 1, "rot": 0,
+                       "attr": "smd", "layer": "F.Cu"},
+                      {"ref": "J1", "pad": "S1", "side": "front", "x": 40, "y": 20, "w": 1, "h": 1, "rot": 0,
+                       "attr": "smd", "layer": "F.Cu"}]
+    same_number = layer.audit_layers(fab, names_of(fab), [], ["J1"], [], twice)
+    check("pads that share a number are each checked and named by position",
+          "no paste aperture under connector J1 pad at position 5" in "\n".join(same_number["problems"])
+          and "position 4" not in "\n".join(same_number["problems"]))
 
 
 def test_package_with_layers(tmp):
@@ -415,14 +563,33 @@ def test_package_with_layers(tmp):
     tools.board_layer_data = lambda pcb, refs=(): dict(FAKE_BOARD)
     try:
         result = tools.verify_package(fab, ["U1"], ["J1"])
+        result["problems"] = [p for p in result["problems"] if "module" in p or "connector" in p or "drill tool" in p]
+        enforced = tools.verify_package(fab, ["U1"], ["J1"], no_paste_refs=["U1"])
+        enforced["problems"] = [p for p in enforced["problems"] if "module" in p or "connector" in p or "drill tool" in p]
+        missing = tools.verify_package(fab, [], [], board=tmp / "missing.kicad_pcb")
     finally:
         tools.board_layer_data = real_probe
     check("package audit finds the board next to the fab directory",
           result["board"]["file"] == str(board))
     check("package audit runs the position checks when the board can be read",
           result["layers"]["via_tenting"]["checked"] is True)
-    check("layer findings reach the package problems",
-          any("hand-soldered module U1" in p for p in result["problems"]) and result["pass"] is False)
+    check("layer rules reach the package problems and warnings",
+          any("connector J1 pad 2" in p for p in result["problems"])
+          and any("paste aperture under module U1" in w for w in result["layers"]["warnings"]))
+    check("a no-paste rule turns the paste warning into a problem",
+          any("paste aperture under module U1 on pad 1" in p for p in enforced["problems"]))
+    check("a board file that does not exist is reported and the audit still runs",
+          missing["board"]["error"] == "the board file does not exist"
+          and missing["layers"]["via_tenting"]["checked"] is False
+          and not any(("module" in p or "connector" in p or "drill tool" in p) for p in missing["problems"]))
+    check("complete is false only when something could not be checked",
+          result["complete"] is False
+          and any(n["check"] == "via tenting on the back side" for n in result["layers"]["not_checked"]))
+    (fab / "board-B_Paste.gbr").write_text("%TF.FileFunction,Paste,Bot*%\nD03*\n")
+    unreadable = tools.verify_package(fab, [], [])
+    check("a layer that cannot be parsed lowers complete, not pass",
+          unreadable["complete"] is False
+          and any(n["file"] == "board-B_Paste.gbr" for n in unreadable["layers"]["not_checked"]))
 
     tools.board_layer_data = lambda pcb, refs=(): {"error": "no pcbnew here", "attempts": []}
     try:
@@ -441,7 +608,7 @@ def main():
     test_geometry_probe(tmp)
     test_probe_isolation(tmp)
     test_layer_parsers()
-    test_layer_audit()
+    test_layer_audit(tmp)
     test_package_with_layers(tmp)
     print()
     if failures:

@@ -66,13 +66,19 @@ KICAD_VERIFY_SCHEMA = {
             },
             "board": {
                 "type": "string",
-                "description": "Package mode: the .kicad_pcb the outputs were made from. Without it, a board next to the fab directory is used. It enables the position checks (paste under hand-soldered modules, required connector paste, exposed vias) and needs a Python with pcbnew.",
+                "description": "Package mode: the .kicad_pcb the outputs were made from. Without it, a board next to the fab directory is used. It enables the position checks (paste on excluded or no-paste modules, required connector paste, exposed vias) and needs a Python with pcbnew.",
                 "default": "",
             },
             "pin_in_paste_refs": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Package mode: reference designators of connectors that must have paste on every pad (pin-in-paste).",
+                "description": "Package mode: reference designators of connectors that must have paste on every pad (pin-in-paste). Missing paste is a problem.",
+                "default": [],
+            },
+            "no_paste_refs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Package mode: reference designators of modules that must have no paste (for example ones that will be hand-soldered after assembly). Paste on their pads is a problem. For modules only in exclude_refs it is reported as a warning.",
                 "default": [],
             },
         },
@@ -231,22 +237,23 @@ b = pcbnew.LoadBoard(sys.argv[1])
 refs = set(json.loads(sys.argv[2]))
 def mm(v):
     return round(v / 1e6, 4)
-def box_of(poly):
-    bb = poly.BBox()
-    return [mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom())]
 attrs = {pcbnew.PAD_ATTRIB_PTH: "thru_hole", pcbnew.PAD_ATTRIB_NPTH: "np_thru_hole", pcbnew.PAD_ATTRIB_SMD: "smd"}
-pads, courtyards = [], {}
+pads, yards, yard_errors = [], {}, {}
 for fp in b.GetFootprints():
     ref = fp.GetReference()
+    side = "back" if fp.GetLayer() == pcbnew.B_Cu else "front"
     for pad in fp.Pads():
-        size = pad.GetSize()
+        try:
+            size = pad.GetSize()
+        except TypeError:
+            size = pad.GetSize(pcbnew.F_Cu)
         layer = None
         if pad.IsOnLayer(pcbnew.F_Cu) and not pad.IsOnLayer(pcbnew.B_Cu):
             layer = "F.Cu"
         elif pad.IsOnLayer(pcbnew.B_Cu) and not pad.IsOnLayer(pcbnew.F_Cu):
             layer = "B.Cu"
         pads.append({
-            "ref": ref, "pad": pad.GetNumber(),
+            "ref": ref, "pad": pad.GetNumber(), "side": side,
             "x": mm(pad.GetPosition().x), "y": mm(pad.GetPosition().y),
             "w": mm(size.x), "h": mm(size.y), "rot": pad.GetOrientationDegrees(),
             "attr": attrs.get(pad.GetAttribute(), "other"), "layer": layer,
@@ -256,9 +263,11 @@ for fp in b.GetFootprints():
         try:
             poly = fp.GetCourtyard(yard)
             if poly is not None and poly.OutlineCount() > 0:
-                courtyards[ref] = box_of(poly)
-        except Exception:
-            pass
+                yards[ref] = poly
+            else:
+                yard_errors[ref] = "the footprint has no courtyard shape"
+        except Exception as exc:
+            yard_errors[ref] = str(exc)[:200]
 vias = []
 for t in b.GetTracks():
     if isinstance(t, pcbnew.PCB_VIA):
@@ -267,10 +276,16 @@ for t in b.GetTracks():
             sides.append("front")
         if t.BottomLayer() == pcbnew.B_Cu:
             sides.append("back")
-        vias.append({"x": mm(t.GetPosition().x), "y": mm(t.GetPosition().y),
-                     "size": mm(t.GetWidth(t.TopLayer())), "drill": mm(t.GetDrill()),
-                     "mask_sides": sides})
-print(json.dumps({"pads": pads, "vias": vias, "courtyards": courtyards}))
+        point = t.GetPosition()
+        x, y = mm(point.x), mm(point.y)
+        vias.append({
+            "x": x, "y": y, "size": mm(t.GetWidth(t.TopLayer())), "drill": mm(t.GetDrill()),
+            "mask_sides": sides,
+            "inside": sorted(ref for ref, poly in yards.items() if poly.Contains(point)),
+            "in_pads": sorted({p["ref"] for p in pads if p["ref"] in refs and p["w"] and p["h"] and
+                               abs(p["x"] - x) <= p["w"] / 2 and abs(p["y"] - y) <= p["h"] / 2}),
+        })
+print(json.dumps({"pads": pads, "vias": vias, "courtyard_errors": yard_errors}))
 '''
 
 
@@ -330,38 +345,40 @@ def verify_board(path, record=True):
 PLACEHOLDER_RE = re.compile(r"\b(TBD|TBC|PLACEHOLDER)\b", re.I)
 
 
-def _audit_package_layers(fab, files, exclude_refs, pin_in_paste_refs, board):
+def _audit_package_layers(fab, files, exclude_refs, pin_in_paste_refs, no_paste_refs, board):
     """Drill, paste and mask measurements for a fab directory."""
-    board_file = None
-    if board:
-        board_file = Path(board).expanduser()
-        if board_file.is_dir():
+    info, data = {"file": None}, None
+    try:
+        board_file = Path(board).expanduser() if board else None
+        if board_file is not None and board_file.is_dir():
             board_file = _find_design_file(board_file, ".kicad_pcb")
-        board_file = board_file.resolve()
-    else:
-        try:
+        elif board_file is None:
             board_file = _find_design_file(fab.parent, ".kicad_pcb")
-        except FileNotFoundError:
-            board_file = None
-    data, info = None, {"file": str(board_file) if board_file else None}
-    if board_file is not None and board_file.is_file():
-        refs = sorted(set(exclude_refs) | set(pin_in_paste_refs))
-        data = board_layer_data(board_file, refs)
-        if "error" in data:
-            info["error"] = data["error"]
-            data = None
-        try:
-            newest_output = max((fab / name).stat().st_mtime for name in files)
-            if board_file.stat().st_mtime > newest_output + 1e-6:
-                info["warning"] = "the board file is newer than every fabrication output"
-        except OSError:
-            pass
-    audit = fab_layers.audit_layers(fab, files, exclude_refs, pin_in_paste_refs, data)
+        if board_file is not None:
+            board_file = board_file.resolve()
+            info["file"] = str(board_file)
+            if board_file.is_file():
+                refs = sorted(set(exclude_refs) | set(pin_in_paste_refs))
+                data = board_layer_data(board_file, refs)
+                if "error" in data:
+                    info["error"] = data["error"]
+                    data = None
+                try:
+                    newest_output = max((fab / name).stat().st_mtime for name in files)
+                    if board_file.stat().st_mtime > newest_output + 1e-6:
+                        info["warning"] = "the board file is newer than every fabrication output"
+                except OSError:
+                    pass
+            else:
+                info["error"] = "the board file does not exist"
+    except (FileNotFoundError, OSError) as exc:
+        info["error"] = f"board file not found ({exc})"
+    audit = fab_layers.audit_layers(fab, files, exclude_refs, pin_in_paste_refs, no_paste_refs, data)
     layers = {key: value for key, value in audit.items() if key != "problems"}
     return layers, audit["problems"], info
 
 
-def verify_package(path, exclude_refs=(), pin_in_paste_refs=(), board=None):
+def verify_package(path, exclude_refs=(), pin_in_paste_refs=(), board=None, no_paste_refs=()):
     fab = Path(path).expanduser().resolve()
     if fab.is_file() and fab.suffix == ".zip":
         zips = [fab]
@@ -420,7 +437,7 @@ def verify_package(path, exclude_refs=(), pin_in_paste_refs=(), board=None):
         problems.append("no package zip found")
 
     layers, layer_problems, board_info = _audit_package_layers(
-        fab, files, exclude_refs, pin_in_paste_refs, board)
+        fab, files, exclude_refs, pin_in_paste_refs, no_paste_refs, board)
     problems.extend(layer_problems)
 
     return {
@@ -433,6 +450,8 @@ def verify_package(path, exclude_refs=(), pin_in_paste_refs=(), board=None):
         "zip": zip_result,
         "layers": layers,
         "board": board_info,
+        # False when a file or check could not be done; see layers.not_checked.
+        "complete": not layers["not_checked"],
         "problems": problems,
         "pass": not problems,
     }
@@ -452,6 +471,7 @@ def kicad_verify(args, **kwargs) -> str:
                 args.get("exclude_refs") or [],
                 args.get("pin_in_paste_refs") or [],
                 args.get("board") or None,
+                args.get("no_paste_refs") or [],
             )
         else:
             result = {"error": "mode must be schematic, board or package"}

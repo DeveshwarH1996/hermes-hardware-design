@@ -3,39 +3,47 @@
 The audit parses the fabrication outputs themselves: Excellon drill files and
 Gerber paste and solder-mask layers. Positions in those files are compared
 with the board through the pcbnew probe, so the geometric checks are skipped,
-and reported as skipped, when the board cannot be read. Nothing here modifies a
-file. When a file cannot be parsed, the reason is reported instead of a guess.
+and reported as skipped, when the board cannot be read.
+
+Three lists keep the result honest:
+
+- `problems`: the package breaks a rule the caller asked for.
+- `warnings`: measurements worth a look that may also be a deliberate choice.
+- `not_checked`: files or checks that could not be done, each with its reason.
+  A file this parser does not understand is never counted as a defect.
+
+Nothing here modifies a file.
 """
 
+import math
 import re
 from pathlib import Path
 
-DRILL_TOOL_RE = re.compile(r"^T(\d+)C([\d.]+)")
-DRILL_SELECT_RE = re.compile(r"^T(\d+)$")
-DRILL_HIT_RE = re.compile(r"^X(-?[\d.]+)Y(-?[\d.]+)(?:G85X(-?[\d.]+)Y(-?[\d.]+))?")
+DRILL_TOOL_RE = re.compile(r"^T0*(\d+)(?:[FS][^C]*)?C([\d.]+)")
+DRILL_SELECT_RE = re.compile(r"^T0*(\d+)$")
+DRILL_COORDINATE_RE = re.compile(r"^(?:X(-?[\d.]+))?(?:Y(-?[\d.]+))?(?:G85X(-?[\d.]+)Y(-?[\d.]+))?")
 DRILL_SLOT_RE = re.compile(r"^G85X(-?[\d.]+)Y(-?[\d.]+)")
 DRILL_FUNCTION_RE = re.compile(r"TA\.AperFunction,(Plated|NonPlated),(?:PTH|NPTH),([A-Za-z]+)")
-DRILL_PLATING_RE = re.compile(r"TF\.FileFunction,(Plated|NonPlated)")
+DRILL_PLATING_RE = re.compile(r"TF\.FileFunction,(Plated|NonPlated|MixedPlating)")
+DRILL_COMMAND_RE = re.compile(r"^(?:M(?:02|30|48|71|72|95|97|98)|G(?:05|90|93))")
 GERBER_FUNCTION_RE = re.compile(r"%TF\.FileFunction,([A-Za-z]+)(?:,([A-Za-z]+))?\*%")
-GERBER_FORMAT_RE = re.compile(r"%FSL([LT]?)AX(\d)(\d)Y(\d)(\d)\*%")
-GERBER_APERTURE_RE = re.compile(r"%ADD(\d+)([A-Za-z_]+)(?:,([^*]*))?\*%")
+GERBER_FORMAT_RE = re.compile(r"%FS([LT]?)([AI])X(\d)(\d)Y(\d)(\d)\*%")
+GERBER_APERTURE_RE = re.compile(r"%ADD(\d+)([A-Za-z_.$][\w.$]*)(?:,([^*]*))?\*%")
 GERBER_OPERATION_RE = re.compile(
-    r"^(?:G\d+)?(?:X(-?\d+))?(?:Y(-?\d+))?(?:I(-?\d+))?(?:J(-?\d+))?D0*(\d+)(?:G\d+)?$")
-GERBER_SELECT_RE = re.compile(r"^D(\d+)$")
+    r"^(?:G0?[1-4]?)?(?:X(-?\d+))?(?:Y(-?\d+))?(?:I(-?\d+))?(?:J(-?\d+))?D0*(\d+)$")
+GERBER_SELECT_RE = re.compile(r"^(?:G0?54)?D(\d+)$")
 
 POSITION_TOLERANCE_MM = 0.05
 
 
 def _scaled_number(raw, scale, mode, int_digits, dec_digits):
     """Turn one coordinate into millimetres. `mode` is "decimal", "leading" or
-    "trailing" (zeros suppressed on that side)."""
+    "trailing" (zeros omitted on that side)."""
     negative = raw.startswith("-")
     digits = raw.lstrip("-")
     if mode == "decimal":
         value = float(digits)
     else:
-        if int(digits[0]) == 0 and mode == "leading":
-            raise ValueError("a leading zero appears although leading zeros are said to be suppressed")
         total = int_digits + dec_digits
         if len(digits) > total:
             raise ValueError(f"coordinate {raw} is longer than its format")
@@ -47,16 +55,30 @@ def _scaled_number(raw, scale, mode, int_digits, dec_digits):
     return -value if negative else value
 
 
+def _plating_of(match):
+    return None if match is None or match.group(1) == "MixedPlating" else match.group(1) == "Plated"
+
+
 def parse_drill(text):
-    """Summarise one Excellon drill file."""
+    """Summarise one Excellon drill file.
+
+    Every tool carries its own plating when the file marks it; otherwise the
+    file's own marking is used. A file with a line this parser does not
+    understand is reported as not parsed instead of counted partially.
+    """
     lines = [line.strip() for line in text.splitlines()]
-    header, body, in_header = [], [], True
+    header, body, ended = [], [], None
     for line in lines:
-        if in_header and line == "%":
-            in_header = False
-            continue
-        (header if in_header else body).append(line)
+        if ended is None:
+            if line in ("%", "M95"):
+                ended = line
+                continue
+            header.append(line)
+        else:
+            body.append(line)
     head = "\n".join(header)
+    if ended is None:
+        return {"parsed": False, "reason": "the header is never ended (no line with % or M95)"}
     fmt = re.search(r"FORMAT=\{([^}]*)\}", head, re.I)
     fmt_text = fmt.group(1).lower() if fmt else ""
     if "metric" in fmt_text or re.search(r"(?im)^METRIC", head):
@@ -65,58 +87,83 @@ def parse_drill(text):
         scale = 25.4
     else:
         return {"parsed": False, "reason": "the header does not say whether units are mm or inch"}
-    has_decimal = any(DRILL_HIT_RE.match(line) and "." in line for line in body)
-    mode = None
-    if "decimal" in fmt_text:
-        mode = "decimal"
-    elif has_decimal:
+    has_decimal = any(DRILL_COORDINATE_RE.match(line) and "." in line for line in body)
+    old_format = re.search(r"FILE_FORMAT=(\d+):(\d+)", head, re.I)
+    if "decimal" in fmt_text or has_decimal:
         mode = "decimal"
     elif "leading" in fmt_text:
         mode = "leading"
     elif "trailing" in fmt_text:
         mode = "trailing"
-    old_format = re.search(r"FILE_FORMAT=(\d+):(\d+)", head, re.I)
-    if mode is None:
+    else:
         return {"parsed": False, "reason": "coordinates have no decimal point and the header does not say which zeros are omitted"}
     if mode != "decimal" and old_format is None:
         return {"parsed": False, "reason": "coordinates omit zeros but the header does not state how many digits they have"}
 
-    tools, order, function = {}, [], None
+    file_plating = _plating_of(DRILL_PLATING_RE.search(head))
+    tools, order, pending = {}, [], None
     for line in header:
         attr = DRILL_FUNCTION_RE.search(line)
         if attr:
-            function = attr.group(2)
+            pending = {"plated": attr.group(1) == "Plated", "function": attr.group(2)}
             continue
         tool = DRILL_TOOL_RE.match(line)
         if tool:
+            try:
+                diameter = round(float(tool.group(2)) * scale, 4)
+            except ValueError:
+                return {"parsed": False, "reason": f"tool size {tool.group(2)!r} is not a number"}
             number = int(tool.group(1))
-            tools[number] = {"tool": number, "diameter_mm": round(float(tool.group(2)) * scale, 4),
-                              "function": function, "hits": 0, "slots": 0}
+            tools[number] = {"tool": number, "diameter_mm": diameter, "function": None,
+                             "plated": file_plating, "hits": 0, "slots": 0}
             order.append(number)
-            function = None
+            if pending:
+                tools[number].update(pending)
+                pending = None
     if not tools:
         return {"parsed": False, "reason": "no drill tool (T<number>C<size>) is defined in the header"}
 
     # Only used when zeros are omitted; decimal coordinates carry their point.
-    int_digits, dec_digits = ((int(old_format.group(1)), int(old_format.group(2)))
-                              if old_format else (0, 0))
-    current, holes, slots, unparsable = None, 0, 0, None
+    if old_format:
+        int_digits, dec_digits = int(old_format.group(1)), int(old_format.group(2))
+    else:
+        int_digits = dec_digits = 0
+    current, holes, slots, x, y = None, 0, 0, None, None
+    unknown = []
     for line in body:
+        if not line or line[0] == ";" or line in ("%", "M95"):
+            continue
         select = DRILL_SELECT_RE.match(line)
         if select:
             current = tools.get(int(select.group(1)))
             continue
+        if DRILL_COMMAND_RE.match(line) or line.startswith(("G00", "G01")):
+            continue
+        if line in ("M15", "M16", "M17", "M18"):
+            # Route mode: the tool goes down at the start of each routed slot.
+            if line == "M15" and current is not None:
+                current["slots"] += 1
+                slots += 1
+            continue
         slot = DRILL_SLOT_RE.match(line)
-        hit = None if slot else DRILL_HIT_RE.match(line)
+        hit = None if slot else DRILL_COORDINATE_RE.match(line)
+        if hit and not (hit.group(1) or hit.group(2)):
+            unknown.append(line)
+            continue
         if hit or slot:
             try:
-                for group in (hit or slot).groups():
-                    if group:
-                        _scaled_number(group, scale, mode, int_digits, dec_digits)
+                if slot:
+                    x, y = (_scaled_number(slot.group(1), scale, mode, int_digits, dec_digits),
+                            _scaled_number(slot.group(2), scale, mode, int_digits, dec_digits))
+                else:
+                    if hit.group(1) is not None:
+                        x = _scaled_number(hit.group(1), scale, mode, int_digits, dec_digits)
+                    if hit.group(2) is not None:
+                        y = _scaled_number(hit.group(2), scale, mode, int_digits, dec_digits)
             except ValueError as exc:
-                unparsable = str(exc)
-                break
+                return {"parsed": False, "reason": str(exc)}
             if current is None:
+                unknown.append(line)
                 continue
             if slot or hit.group(3):
                 current["slots"] += 1
@@ -124,17 +171,40 @@ def parse_drill(text):
             else:
                 current["hits"] += 1
                 holes += 1
-    if unparsable:
-        return {"parsed": False, "reason": unparsable}
-    plating = DRILL_PLATING_RE.search(head)
+    if unknown:
+        return {"parsed": False, "reason": f"{len(unknown)} body line(s) were not understood, first: {unknown[0]!r}"}
     return {
         "parsed": True,
         "units": "mm" if scale == 1.0 else "inch",
-        "plated": None if plating is None else plating.group(1) == "Plated",
+        "plated": file_plating,
         "holes": holes,
         "slots": slots,
         "tools": [tools[n] for n in order],
     }
+
+
+def _aperture_size(shape, params, scale):
+    """[width, height] in mm for the apertures KiCad emits, else None.
+
+    KiCad's RoundRect macro takes the corner radius first and then the X and Y
+    of its four corners, so its extent is twice the largest coordinate plus the
+    radius on each axis. Other macros are left unmeasured rather than guessed.
+    """
+    try:
+        nums = [float(p) * scale for p in params if p != ""]
+    except ValueError:
+        return None
+    if shape == "C" and len(nums) >= 1:
+        return [nums[0], nums[0]]
+    if shape in ("R", "O") and len(nums) >= 2:
+        return [nums[0], nums[1]]
+    if shape == "P" and len(nums) >= 1:
+        return [nums[0], nums[0]]
+    if shape == "RoundRect" and len(nums) >= 9:
+        radius = nums[0]
+        xs, ys = nums[1:9:2], nums[2:9:2]
+        return [round(2 * (max(map(abs, xs)) + radius), 4), round(2 * (max(map(abs, ys)) + radius), 4)]
+    return None
 
 
 def parse_gerber(text):
@@ -147,19 +217,13 @@ def parse_gerber(text):
     else:
         return {"parsed": False, "reason": "the file does not declare its units (%MOMM or %MOIN)"}
     fmt = GERBER_FORMAT_RE.search(text)
+    if fmt and fmt.group(2) == "I":
+        return {"parsed": False, "reason": "incremental coordinates (%FSAI) are not supported"}
     apertures = {}
     for match in GERBER_APERTURE_RE.finditer(text):
         dcode, shape = int(match.group(1)), match.group(2)
         params = (match.group(3) or "").split("X")
-        size = None
-        try:
-            if shape in ("C", "P"):
-                size = [round(float(params[0]) * scale, 4)] * 2
-            elif shape in ("R", "O") and len(params) >= 2:
-                size = [round(float(params[0]) * scale, 4), round(float(params[1]) * scale, 4)]
-        except ValueError:
-            size = None
-        apertures[dcode] = {"shape": shape, "size_mm": size}
+        apertures[dcode] = {"shape": shape, "size_mm": _aperture_size(shape, params, scale)}
 
     def coordinate(raw):
         if fmt is None:
@@ -167,7 +231,7 @@ def parse_gerber(text):
                 raise ValueError(f"coordinate {raw} has no decimal point and the file has no %FS format")
             return float(raw) * scale
         mode = "leading" if fmt.group(1) in ("", "L") else "trailing"
-        return _scaled_number(raw, scale, mode, int(fmt.group(2)), int(fmt.group(3)))
+        return _scaled_number(raw, scale, mode, int(fmt.group(3)), int(fmt.group(4)))
 
     function = GERBER_FUNCTION_RE.search(text)
     flashes, draws, current, polarity = [], 0, None, "D"
@@ -175,7 +239,7 @@ def parse_gerber(text):
     try:
         # Extended blocks (%...%) can span lines and end right before the next
         # data statement, so walk the file block by block instead of splitting
-        # on "*" alone.
+        # on "*" alone. Polarity is modal: LPC lasts until the next LPD.
         for token in re.finditer(r"%[^%]*%|[^%]+", text, re.S):
             chunk = token.group(0)
             if chunk.startswith("%") and chunk.endswith("%") and len(chunk) >= 2:
@@ -206,9 +270,13 @@ def parse_gerber(text):
                                      "clear": polarity == "C"})
                 elif code == 1:
                     draws += 1
-                polarity = "D"
     except ValueError as exc:
         return {"parsed": False, "reason": str(exc)}
+    unsupported = [label for label, found in (
+        ("step and repeat (%SR)", "%SR" in text),
+        ("block apertures (%AB)", "%AB" in text),
+        ("regions (G36)", bool(re.search(r"(?m)^G0?36\b", text))),
+    ) if found]
     kind, side = (function.group(1).lower(), (function.group(2) or "").lower()) if function else ("", "")
     return {
         "parsed": True,
@@ -218,6 +286,7 @@ def parse_gerber(text):
         "apertures": apertures,
         "flashes": flashes,
         "draws": draws,
+        "unsupported": unsupported,
     }
 
 
@@ -249,190 +318,248 @@ def _looks_like_layer(name):
     return layer_role(name, {"file_function": "", "side": ""}) is not None
 
 
-def _inside(flash, rect, sign):
-    """Is the flash centre inside an axis-aligned rectangle?"""
-    return (rect["x1"] - POSITION_TOLERANCE_MM <= flash["x"] <= rect["x2"] + POSITION_TOLERANCE_MM and
-            rect["y1"] - POSITION_TOLERANCE_MM <= sign * flash["y"] <= rect["y2"] + POSITION_TOLERANCE_MM)
-
-
 def _pad_rect(pad):
-    """Bounding rectangle of a pad, allowing for its rotation."""
-    angle = abs(float(pad.get("rot") or 0)) % 180
+    """Bounding rectangle of a pad at any rotation."""
+    angle = float(pad.get("rot") or 0) * math.pi / 180
     w, h = float(pad["w"]), float(pad["h"])
-    if 45 <= angle < 135:
-        w, h = h, w
-    return {"x1": pad["x"] - w / 2, "y1": pad["y"] - h / 2, "x2": pad["x"] + w / 2, "y2": pad["y"] + h / 2}
+    half_w = round((abs(w * math.cos(angle)) + abs(h * math.sin(angle))) / 2, 4)
+    half_h = round((abs(w * math.sin(angle)) + abs(h * math.cos(angle))) / 2, 4)
+    return {"x1": pad["x"] - half_w, "y1": pad["y"] - half_h, "x2": pad["x"] + half_w, "y2": pad["y"] + half_h}
 
 
-def _y_sign(flashes, points):
-    """KiCad writes fabrication files with Y negated. Count the flashes that
-    line up with board positions under each sign and return the better one."""
-    best, best_count = -1, 0
+def _aperture_rect(flash, aperture, sign):
+    """Rectangle a flash covers on the board, or a point when its aperture has
+    no known size."""
+    width, height = ((aperture or {}).get("size_mm") or [0.0, 0.0])
+    x, y = flash["x"], sign * flash["y"]
+    return {"x1": x - width / 2, "y1": y - height / 2, "x2": x + width / 2, "y2": y + height / 2}
+
+
+def _overlaps(a, b):
+    pad = POSITION_TOLERANCE_MM
+    return (a["x1"] - pad < b["x2"] and b["x1"] - pad < a["x2"]
+            and a["y1"] - pad < b["y2"] and b["y1"] - pad < a["y2"])
+
+
+def _y_sign(layers, points):
+    """KiCad writes fabrication files with Y negated. Count the apertures that
+    line up with board positions under each sign and return the sign with more
+    matches, the matched count and the total count."""
+    best, best_count, total = -1, 0, 0
     for sign in (-1, 1):
         count = 0
-        for px, py in points:
-            for flash in flashes:
-                if abs(flash["x"] - px) <= POSITION_TOLERANCE_MM and abs(flash["y"] - sign * py) <= POSITION_TOLERANCE_MM:
+        for layer in layers.values():
+            for flash in layer["flashes"]:
+                if flash["clear"]:
+                    continue
+                total += 1
+                if any(abs(flash["x"] - px) <= POSITION_TOLERANCE_MM
+                       and abs(flash["y"] - sign * py) <= POSITION_TOLERANCE_MM for px, py in points):
                     count += 1
-                    break
         if count > best_count:
             best, best_count = sign, count
-    return best, best_count
+    return best, best_count, total // 2
 
 
-def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), board=None):
+def _pad_names(pads, ref, indexes):
+    """A name for each pad of a footprint: its number, or its position in the
+    board data when several pads share a number or have none."""
+    counts = {}
+    for pad in pads:
+        if pad["ref"] == ref and pad.get("pad"):
+            counts[pad["pad"]] = counts.get(pad["pad"], 0) + 1
+    names = []
+    for index in indexes:
+        pad = pads[index]
+        number = pad.get("pad")
+        names.append(f"pad {number}" if number and counts.get(number) == 1 else f"pad at position {index}")
+    return names
+
+
+def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_refs=(), board=None):
     """Drill, paste and mask measurements for the files in a fab directory.
 
     `board` is the pcbnew layer data of the board the outputs came from: pads,
     vias and courtyards. Without it the geometric checks are skipped.
+
+    `no_paste_refs` and `pin_in_paste_refs` are rules the caller asks for, so
+    breaking them is a problem. Paste or exposed vias under a module listed in
+    `exclude_refs` is reported as a warning, because the owner may want it.
     """
     fab = Path(fab)
-    problems, notes = [], []
+    problems, warnings, notes, not_checked = [], [], [], []
     drills, layers = [], {}
     for name in sorted(n for n in names if n.lower().endswith(".drl")):
         try:
             parsed = parse_drill((fab / name).read_text(errors="replace"))
         except OSError as exc:
-            problems.append(f"{name}: could not be read ({exc})")
+            not_checked.append({"file": name, "check": "drill file", "reason": f"could not be read ({exc})"})
             continue
         if not parsed["parsed"]:
-            problems.append(f"{name}: drill file not parsed: {parsed['reason']}")
-            drills.append({"file": name, "parsed": False, "reason": parsed["reason"]})
+            not_checked.append({"file": name, "check": "drill file", "reason": parsed["reason"]})
             continue
-        entry = {"file": name, "parsed": True}
+        entry = {"file": name}
         entry.update({key: parsed[key] for key in ("units", "plated", "holes", "slots", "tools")})
         drills.append(entry)
         name_non_plated = "npth" in name.lower()
         if parsed["plated"] is True and name_non_plated:
-            problems.append(f"{name}: the file name says non-plated but the header says plated")
-        if parsed["plated"] is False and not name_non_plated:
-            problems.append(f"{name}: the header says non-plated but the file name does not")
+            notes.append(f"{name}: the file name says non-plated but the header says plated")
+        if parsed["plated"] is False and "pth" in name.lower() and not name_non_plated:
+            notes.append(f"{name}: the header says non-plated but the file name does not")
 
     vias = (board or {}).get("vias") or []
     pads = (board or {}).get("pads") or []
-    courtyards = (board or {}).get("courtyards") or {}
-    plated_tools = [t for d in drills if d.get("plated") for t in d["tools"]]
+    plated_tools = [t for d in drills for t in d["tools"] if t.get("plated") is True]
+    non_plated_tools = [t for d in drills for t in d["tools"] if t.get("plated") is False]
     via_tools = [t for t in plated_tools if (t.get("function") or "").lower() == "viadrill"]
-    if not via_tools and plated_tools:
+    if plated_tools and not via_tools:
         notes.append("drill files do not mark which tools drill vias, so every plated tool size is listed")
     drill_summary = {
-        "files": [{k: d[k] for k in ("file", "units", "plated", "holes", "slots")} for d in drills if d.get("parsed")],
-        "holes_plated": sum(d["holes"] for d in drills if d.get("parsed") and d.get("plated")),
-        "holes_non_plated": sum(d["holes"] for d in drills if d.get("parsed") and d.get("plated") is False),
-        "holes_plating_unknown": sum(d["holes"] for d in drills if d.get("parsed") and d.get("plated") is None),
+        "files": [{k: d[k] for k in ("file", "units", "plated", "holes", "slots")} for d in drills],
+        "holes_plated": sum(t["hits"] for t in plated_tools),
+        "holes_non_plated": sum(t["hits"] for t in non_plated_tools),
+        "holes_plating_unknown": sum(t["hits"] for d in drills for t in d["tools"] if t.get("plated") is None),
         "via_drill_sizes_mm": sorted({t["diameter_mm"] for t in (via_tools or plated_tools)}),
         "smallest_plated_hole_mm": min((t["diameter_mm"] for t in plated_tools), default=None),
+        "smallest_non_plated_hole_mm": min((t["diameter_mm"] for t in non_plated_tools), default=None),
     }
-    for size in sorted({v["drill"] for v in vias}):
-        if not any(abs(t["diameter_mm"] - size) < 0.011 for t in plated_tools):
-            problems.append(f"board has vias drilled {size:g} mm but no plated drill tool of that size")
-    if vias and not plated_tools:
-        notes.append("no parsed plated drill file to compare with the board's vias")
+    if vias and plated_tools:
+        for size in sorted({v["drill"] for v in vias}):
+            if not any(abs(t["diameter_mm"] - size) < 0.011 for t in plated_tools):
+                problems.append(f"board has vias drilled {size:g} mm but no plated drill tool of that size")
+    elif vias:
+        notes.append("no drill tool is marked plated, so the board's via drill sizes were not compared with the drill files")
 
     for name in sorted(n for n in names if n.lower().endswith((".gbr", ".gtp", ".gbp", ".gts", ".gbs"))):
         try:
             parsed = parse_gerber((fab / name).read_text(errors="replace"))
         except OSError as exc:
-            problems.append(f"{name}: could not be read ({exc})")
+            if _looks_like_layer(name):
+                not_checked.append({"file": name, "check": "paste or mask layer",
+                                    "reason": f"could not be read ({exc})"})
             continue
         if not parsed["parsed"]:
             if _looks_like_layer(name):
-                problems.append(f"{name}: Gerber not parsed: {parsed['reason']}")
+                not_checked.append({"file": name, "check": "paste or mask layer", "reason": parsed["reason"]})
             continue
         role = layer_role(name, parsed)
         if role:
-            layers[role] = {"file": name, "flashes": parsed["flashes"], "apertures": parsed["apertures"]}
+            layers[role] = {"file": name, "flashes": parsed["flashes"], "apertures": parsed["apertures"],
+                             "draws": parsed["draws"], "unsupported": parsed["unsupported"]}
 
-    def smallest(layer):
-        sizes = [a["size_mm"][0] for f in layer["flashes"] if not f["clear"]
+    def layer_summary(layer):
+        sizes = [min(a["size_mm"]) for f in layer["flashes"] if not f["clear"]
                  for a in [layer["apertures"].get(f["aperture"])] if a and a["size_mm"]]
-        return min(sizes, default=None)
-
-    layer_summary = {role: {"file": layer["file"],
-                            "apertures": len(layer["apertures"]),
-                            "flashes": sum(1 for f in layer["flashes"] if not f["clear"]),
-                            "smallest_aperture_mm": smallest(layer)}
-                     for role, layer in sorted(layers.items())}
-    paste_summary = {role: layer_summary[role] for role in layer_summary if role.startswith("paste")}
-    mask_summary = {role: layer_summary[role] for role in layer_summary if role.startswith("mask")}
+        return {"file": layer["file"],
+                "apertures": len(layer["apertures"]),
+                "apertures_with_unknown_size": sum(1 for a in layer["apertures"].values() if not a["size_mm"]),
+                "flashes": sum(1 for f in layer["flashes"] if not f["clear"]),
+                "smallest_aperture_mm": min(sizes, default=None),
+                "draws": layer["draws"],
+                "unsupported": layer["unsupported"]}
 
     geometric = {"checked": False}
     if not pads and not vias:
-        notes.append("board data unavailable: paste and mask positions were not compared with the board "
-                     "(pass the board file and a Python with pcbnew)")
+        reason = "board data unavailable (pass the board file and a Python with pcbnew)"
+        notes.append(f"{reason}: paste and mask positions were not compared with the board")
+        not_checked.append({"check": "paste and via positions", "reason": reason})
+        geometric["reason"] = "board data unavailable"
     elif layers:
-        sign, aligned = _y_sign([f for l in layers.values() for f in l["flashes"]],
-                                [(p["x"], p["y"]) for p in pads] + [(v["x"], v["y"]) for v in vias])
-        flashes_total = sum(len(l["flashes"]) for l in layers.values())
-        if aligned == 0:
-            notes.append("no aperture in the paste or mask layers lines up with a board position, "
-                         "so the positions were not compared")
+        points = [(p["x"], p["y"]) for p in pads] + [(v["x"], v["y"]) for v in vias]
+        sign, matched, total = _y_sign(layers, points)
+        geometric["apertures_aligned"] = matched
+        geometric["apertures_total"] = total
+        if not total or matched * 2 < total:
+            reason = f"only {matched} of {total} apertures line up with a board position"
+            notes.append(f"{reason}, so the positions were not compared")
+            not_checked.append({"check": "paste and via positions", "reason": reason})
+            geometric["reason"] = "apertures do not line up with board positions"
         else:
             geometric["checked"] = True
-            geometric["board_positions_with_aperture"] = aligned
-            geometric["flashes_total"] = flashes_total
             geometric["y_is_negated_in_outputs"] = sign == -1
             paste_hits = {}
             for role, layer in layers.items():
+                for item in layer["unsupported"]:
+                    notes.append(f"{layer['file']} uses {item}: apertures drawn that way are not measured")
                 if not role.startswith("paste"):
                     continue
-                for pad in pads:
-                    if pad.get("attr") != "smd" or pad.get("layer") is None:
+                if layer["unsupported"]:
+                    not_checked.append({"file": layer["file"], "check": "paste positions",
+                                        "reason": f"the layer uses {', '.join(layer['unsupported'])}"})
+                    continue
+                side = role.split("_")[1]
+                for flash in layer["flashes"]:
+                    if flash["clear"]:
                         continue
-                    side = "front" if pad["layer"] == "F.Cu" else "back"
-                    if role != f"paste_{side}":
-                        continue
-                    rect = _pad_rect(pad)
-                    if any(not f["clear"] and _inside(f, rect, sign) for f in layer["flashes"]):
-                        paste_hits.setdefault(pad["ref"], []).append(pad["pad"])
-            for ref in sorted(set(exclude_refs)):
-                for pad in sorted(set(paste_hits.get(ref, []))):
-                    problems.append(f"paste aperture under hand-soldered module {ref} pad {pad}")
+                    rect = _aperture_rect(flash, layer["apertures"].get(flash["aperture"]), sign)
+                    for index, pad in enumerate(pads):
+                        if pad.get("side") == side and pad.get("attr") in ("smd", "thru_hole") \
+                                and _overlaps(rect, _pad_rect(pad)):
+                            paste_hits.setdefault(pad["ref"], set()).add(index)
+            for ref in sorted(set(exclude_refs) | set(no_paste_refs)):
+                found = sorted(paste_hits.get(ref, set()))
+                if not found:
+                    continue
+                text = f"paste aperture under module {ref} on {', '.join(_pad_names(pads, ref, found))}"
+                (problems if ref in set(no_paste_refs) else warnings).append(text)
             for ref in sorted(set(pin_in_paste_refs)):
-                for pad in pads:
-                    if pad["ref"] != ref or pad.get("attr") != "smd" or pad.get("layer") is None:
+                checkable = [index for index, pad in enumerate(pads)
+                             if pad["ref"] == ref and pad.get("attr") in ("smd", "thru_hole")]
+                if not checkable:
+                    notes.append(f"{ref} is listed for pin-in-paste but has no pad on the board")
+                    continue
+                for index in checkable:
+                    pad = pads[index]
+                    name = _pad_names(pads, ref, [index])[0]
+                    if index in paste_hits.get(ref, set()):
                         continue
-                    side = "front" if pad["layer"] == "F.Cu" else "back"
-                    layer = layers.get(f"paste_{side}")
-                    if layer and pad["pad"] not in paste_hits.get(ref, []):
-                        problems.append(f"{layer['file']}: no paste aperture under connector {ref} pad {pad['pad']}")
+                    layer = layers.get(f"paste_{pad.get('side')}")
+                    where = f"{layer['file']}: " if layer else f"no {pad.get('side')} paste layer in the package: "
+                    problems.append(f"{where}no paste aperture under connector {ref} {name}")
             exposed = []
-            for side in ("front", "back"):
-                if f"mask_{side}" not in layers and any(side in (v.get("mask_sides") or []) for v in vias):
-                    notes.append(f"no {side} solder-mask layer in the package: "
-                                 f"via tenting on the {side} was not checked")
             for via in vias:
                 sides = []
                 for side in via.get("mask_sides") or []:
                     layer = layers.get(f"mask_{side}")
-                    if layer and any(not f["clear"] and
-                                     abs(f["x"] - via["x"]) <= POSITION_TOLERANCE_MM and
-                                     abs(f["y"] - sign * via["y"]) <= POSITION_TOLERANCE_MM
-                                     for f in layer["flashes"]):
+                    if layer is None or layer["unsupported"]:
+                        continue
+                    if any(not f["clear"] and
+                           abs(f["x"] - via["x"]) <= POSITION_TOLERANCE_MM and
+                           abs(f["y"] - sign * via["y"]) <= POSITION_TOLERANCE_MM
+                           for f in layer["flashes"]):
                         sides.append(side)
                 if sides:
-                    exposed.append({"x": via["x"], "y": via["y"], "size_mm": via["size"], "sides": sides})
+                    exposed.append({"x": via["x"], "y": via["y"], "sides": sides,
+                                    "inside": via.get("inside") or [], "in_pads": via.get("in_pads") or []})
+            for side in ("front", "back"):
+                if any(side in (v.get("mask_sides") or []) for v in vias):
+                    layer = layers.get(f"mask_{side}")
+                    if layer is None:
+                        not_checked.append({"check": f"via tenting on the {side} side",
+                                            "reason": f"no {side} solder-mask layer in the package"})
+                    elif layer["unsupported"]:
+                        not_checked.append({"file": layer["file"], "check": f"via tenting on the {side} side",
+                                            "reason": f"the layer uses {', '.join(layer['unsupported'])}"})
             for item in exposed:
-                for ref, box in courtyards.items():
-                    if not box or ref not in set(exclude_refs):
-                        continue
-                    x1, y1, x2, y2 = box
-                    if x1 - POSITION_TOLERANCE_MM <= item["x"] <= x2 + POSITION_TOLERANCE_MM \
-                            and y1 - POSITION_TOLERANCE_MM <= item["y"] <= y2 + POSITION_TOLERANCE_MM:
-                        problems.append(f"exposed via under hand-soldered module {ref} at "
-                                        f"({item['x']:g}, {item['y']:g}) mm")
+                for ref in item["inside"]:
+                    if ref in set(exclude_refs) and ref not in item["in_pads"]:
+                        warnings.append(f"exposed via under module {ref} at ({item['x']:g}, {item['y']:g}) mm "
+                                        f"on the {', '.join(item['sides'])} side")
             geometric["vias"] = len(vias)
             geometric["vias_exposed"] = len(exposed)
             geometric["vias_exposed_front"] = sum(1 for e in exposed if "front" in e["sides"])
             geometric["vias_exposed_back"] = sum(1 for e in exposed if "back" in e["sides"])
-            geometric["exposed_via_positions"] = sorted(
-                {f"({e['x']:g}, {e['y']:g})" for e in exposed})[:40]
+            geometric["exposed_via_positions"] = sorted({f"({e['x']:g}, {e['y']:g})" for e in exposed})[:40]
+    for ref, error in ((board or {}).get("courtyard_errors") or {}).items():
+        notes.append(f"courtyard of {ref} could not be read: {error}")
 
     return {
         "drills": drill_summary,
-        "paste_layers": paste_summary,
-        "mask_layers": mask_summary,
+        "paste_layers": {role: layer_summary(layer) for role, layer in sorted(layers.items()) if role.startswith("paste")},
+        "mask_layers": {role: layer_summary(layer) for role, layer in sorted(layers.items()) if role.startswith("mask")},
         "via_tenting": geometric,
+        "warnings": warnings,
         "notes": notes,
+        "not_checked": not_checked,
         "problems": problems,
     }
