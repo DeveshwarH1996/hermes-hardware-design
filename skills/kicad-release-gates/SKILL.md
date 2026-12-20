@@ -28,10 +28,19 @@ Run these before any fabrication export and before calling a board done. Use the
 
 ## Package gate
 
-`kicad_verify(mode='package', path=<fab dir>, exclude_refs=[...])` plus manual review:
+`kicad_verify(mode='package', path=<fab dir>, exclude_refs=[...], pin_in_paste_refs=[...], no_paste_refs=[...])` plus manual review:
+
+Read the result in this order. `problems` lists broken rules. `warnings` lists
+measurements that may also be a deliberate choice, such as paste under an
+excluded module. `complete` is `false` when a file or check could not be done;
+`layers.not_checked` says which and why. `pass: true` with `complete: false`
+means no rule was broken among the checks that could run. It does not mean
+the package was fully checked, so say what was left out.
 
 - Closed outline with any notches present in the exported Edge.Cuts.
-- Plated and non-plated drills separated; slots identified as plated.
+- Plated and non-plated drills separated; slots identified as plated. The audit
+  counts them from the drill files and compares via drill sizes with the tools
+  in them when it has the board.
 - Assembly BOM and CPL contain only parts the assembler places: no owner-installed modules, mounting holes, or fiducials. Full BOM keeps them marked do-not-place.
 - No placeholder MPNs; distributor fields match the schematic.
 - Coordinate frame stated consistently across README, drawings and CPL.

@@ -142,6 +142,37 @@ assembly BOM or CPL. Board-only `MH*` and `FID*` items are always excluded.
 `N/A` is deliberately not treated as a placeholder, because it is legitimate for
 owner-supplied parts.
 
+The audit also parses the fabrication outputs themselves:
+
+- **Drill files:** plated and non-plated holes are counted separately, with
+  slots, via drill sizes and the smallest hole of each kind. A via drill size on
+  the board that has no matching plated drill tool is a problem.
+- **Paste layers:** aperture and flash counts per side, and the smallest
+  aperture. With the board, the audit looks for paste on the pads of the modules
+  you name and on the pads of the connectors you name.
+- **Mask layers:** how many vias are exposed, meaning not covered by solder
+  mask, on each side, with their positions.
+
+Three lists carry the outcome:
+
+- `problems` are rule violations the audit was asked to enforce: a via drill
+  size with no drill tool, no paste on a pad of a connector listed in
+  `pin_in_paste_refs` (through-hole pads included), or paste on a pad of a
+  module listed in `no_paste_refs`.
+- `warnings` are measurements that may also be a deliberate choice: paste
+  under a module listed in `exclude_refs`, or an exposed via under a module
+  listed in `exclude_refs` or `no_paste_refs`.
+- `not_checked` lists every file or check that could not be done, with its
+  reason. The result's `complete` field is then `false`. A file the parser does
+  not understand lands there. It never counts as a defect.
+
+The position checks need the board the outputs came from and a Python with
+`pcbnew`. Pass it with `board=<file>`; without it, a board next to the fab
+directory is used. When the board cannot be read, the layers are still measured
+and the position checks appear under `not_checked`. KiCad's export convention
+negates Y. If fewer than half of the apertures line up with board positions, the
+positions are not compared and the result says so.
+
 ## The export gate
 
 `pre_tool_call` watches terminal commands for:
