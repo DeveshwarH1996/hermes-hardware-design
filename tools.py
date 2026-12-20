@@ -573,7 +573,8 @@ def _audit_package_layers(fab, files, exclude_refs, pin_in_paste_refs, no_paste_
                             info[key] = data[key]
                     data = None
                 else:
-                    for key in ("pcbnew_python", "pcbnew_python_source", "pcbnew_file", "pcbnew_bindings_dir",
+                    for key in ("pcbnew_python", "pcbnew_python_source", "pcbnew_file", "pcbnew_version",
+                                "pcbnew_bindings_dir",
                                 "pcbnew_bindings_dir_appended", "bindings_dir_not_used", "version_warning",
                                 "earlier_attempts", "bindings_dir_note"):
                         if key in data:

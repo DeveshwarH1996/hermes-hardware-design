@@ -870,7 +870,7 @@ def test_package_reports_bindings_origin(tmp):
     board.write_text("(kicad_pcb)\n")
     real_probe = tools.board_layer_data
     provenance = {"pcbnew_python": "/usr/bin/python3", "pcbnew_python_source": "system",
-                  "pcbnew_file": "/usr/lib/python3/dist-packages/pcbnew.py",
+                  "pcbnew_file": "/usr/lib/python3/dist-packages/pcbnew.py", "pcbnew_version": "9.0.9-x",
                   "version_warning": "the Python bindings are pcbnew 8.0.8 but kicad-cli is 9.0.9"}
     tools.board_layer_data = lambda pcb, refs=(): dict(FAKE_BOARD, **provenance)
     try:
@@ -880,6 +880,7 @@ def test_package_reports_bindings_origin(tmp):
     check("package mode reports which Python and bindings file were used",
           result["board"]["pcbnew_python"] == "/usr/bin/python3"
           and result["board"]["pcbnew_file"] == "/usr/lib/python3/dist-packages/pcbnew.py"
+          and result["board"]["pcbnew_version"] == "9.0.9-x"
           and result["board"]["version_warning"] == provenance["version_warning"])
     failure = {"error": "board pad and via data unavailable",
                "attempts": [{"python": "/x", "exit_code": 1, "stderr": "No module named 'pcbnew'"}],
