@@ -447,6 +447,32 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
             layers[role] = {"file": name, "flashes": parsed["flashes"], "apertures": parsed["apertures"],
                              "draws": parsed["draws"], "unsupported": parsed["unsupported"]}
 
+    # How much the audit can say about paste on each side: "checked" (the layer
+    # was read), "present" (a file for that side exists but could not be read or
+    # uses constructs the parser does not measure) or "absent".
+    paste_state, paste_reason = {}, {}
+    for side in ("front", "back"):
+        layer = layers.get(f"paste_{side}")
+        if layer is None:
+            paste_state[side] = "absent"
+        elif layer["unsupported"]:
+            paste_state[side] = "present"
+            paste_reason[side] = f"{layer['file']} uses {', '.join(layer['unsupported'])}"
+        else:
+            paste_state[side] = "checked"
+    for entry in not_checked:
+        name_role = layer_role(entry.get("file") or "", {"file_function": "", "side": ""})
+        if name_role and name_role.startswith("paste"):
+            side = name_role.split("_")[1]
+            paste_state[side] = "present"
+            paste_reason[side] = f"{entry['file']} could not be read: {entry['reason']}"
+
+    def unchecked(kind, ref, side):
+        if paste_state.get(side) == "present":
+            entry = {"check": f"{kind} {ref} on the {side} side", "reason": paste_reason[side]}
+            if entry not in not_checked:
+                not_checked.append(entry)
+
     def layer_summary(layer):
         sizes = [min(a["size_mm"]) for f in layer["flashes"] if not f["clear"]
                  for a in [layer["apertures"].get(f["aperture"])] if a and a["size_mm"]]
@@ -498,10 +524,15 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
                             paste_hits.setdefault(pad["ref"], set()).add(index)
             for ref in sorted(set(exclude_refs) | set(no_paste_refs)):
                 found = sorted(paste_hits.get(ref, set()))
-                if not found:
-                    continue
-                text = f"paste aperture under module {ref} on {', '.join(_pad_names(pads, ref, found))}"
-                (problems if ref in set(no_paste_refs) else warnings).append(text)
+                if found:
+                    text = f"paste aperture under module {ref} on {', '.join(_pad_names(pads, ref, found))}"
+                    (problems if ref in set(no_paste_refs) else warnings).append(text)
+                else:
+                    for pad in pads:
+                        if pad["ref"] == ref and pad.get("attr") in ("smd", "thru_hole"):
+                            unchecked("paste under module", ref, pad.get("side"))
+                if ref in set(no_paste_refs) and not any(pad["ref"] == ref for pad in pads):
+                    notes.append(f"{ref} is listed in no_paste_refs but is not on the board")
             for ref in sorted(set(pin_in_paste_refs)):
                 checkable = [index for index, pad in enumerate(pads)
                              if pad["ref"] == ref and pad.get("attr") in ("smd", "thru_hole")]
@@ -510,12 +541,20 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
                     continue
                 for index in checkable:
                     pad = pads[index]
-                    name = _pad_names(pads, ref, [index])[0]
                     if index in paste_hits.get(ref, set()):
                         continue
-                    layer = layers.get(f"paste_{pad.get('side')}")
-                    where = f"{layer['file']}: " if layer else f"no {pad.get('side')} paste layer in the package: "
-                    problems.append(f"{where}no paste aperture under connector {ref} {name}")
+                    side = pad.get("side")
+                    name = _pad_names(pads, ref, [index])[0]
+                    if paste_state.get(side) == "checked":
+                        problems.append(f"{layers[f'paste_{side}']['file']}: no paste aperture under "
+                                        f"connector {ref} {name}")
+                    elif paste_state.get(side) == "present":
+                        # A file exists but says nothing the audit trusts, so the
+                        # missing paste is not known.
+                        unchecked("paste under connector", ref, side)
+                    else:
+                        problems.append(f"no {side} paste layer in the package: no paste aperture under "
+                                        f"connector {ref} {name}")
             exposed = []
             for via in vias:
                 sides = []
@@ -542,7 +581,7 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
                                             "reason": f"the layer uses {', '.join(layer['unsupported'])}"})
             for item in exposed:
                 for ref in item["inside"]:
-                    if ref in set(exclude_refs) and ref not in item["in_pads"]:
+                    if ref in set(exclude_refs) | set(no_paste_refs) and ref not in item["in_pads"]:
                         warnings.append(f"exposed via under module {ref} at ({item['x']:g}, {item['y']:g}) mm "
                                         f"on the {', '.join(item['sides'])} side")
             geometric["vias"] = len(vias)
@@ -550,8 +589,16 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
             geometric["vias_exposed_front"] = sum(1 for e in exposed if "front" in e["sides"])
             geometric["vias_exposed_back"] = sum(1 for e in exposed if "back" in e["sides"])
             geometric["exposed_via_positions"] = sorted({f"({e['x']:g}, {e['y']:g})" for e in exposed})[:40]
+    else:
+        reason = "no paste or solder-mask layer could be read from the package"
+        notes.append(f"{reason}, so paste and via positions were not compared")
+        not_checked.append({"check": "paste and via positions", "reason": reason})
+        geometric["reason"] = "no paste or mask layer"
     for ref, error in ((board or {}).get("courtyard_errors") or {}).items():
         notes.append(f"courtyard of {ref} could not be read: {error}")
+        if geometric["checked"]:
+            not_checked.append({"check": f"exposed vias under {ref}",
+                                 "reason": f"courtyard could not be read: {error}"})
 
     return {
         "drills": drill_summary,

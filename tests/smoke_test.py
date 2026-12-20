@@ -549,6 +549,46 @@ def test_layer_audit(tmp):
           "no paste aperture under connector J1 pad at position 5" in "\n".join(same_number["problems"])
           and "position 4" not in "\n".join(same_number["problems"]))
 
+    one_via = dict(FAKE_BOARD, vias=[FAKE_BOARD["vias"][0]])
+    fab3 = make_layer_fab(tmp.parent / f"layer-fab-unsupported-{len(failures)}")
+    (fab3 / "board-F_Paste.gbr").write_text("%TF.FileFunction,Paste,Top*%\n%FSLAX46Y46*%\n%MOMM*%\nG36*\nX10Y10D02*\nM02*\n")
+    regions = layer.audit_layers(fab3, names_of(fab3), [], ["J1"], [], one_via)
+    check("a paste layer the audit cannot measure is not a missing paste",
+          regions["problems"] == []
+          and any(n["check"] == "paste under connector J1 on the front side" and "regions" in n["reason"]
+                  for n in regions["not_checked"]))
+    (fab3 / "board-F_Paste.gbr").write_text("%TF.FileFunction,Paste,Top*%\nD03*\n")
+    unreadable = layer.audit_layers(fab3, names_of(fab3), [], ["J1"], [], one_via)
+    check("an unreadable paste layer is not a missing paste",
+          unreadable["problems"] == []
+          and any(n["check"] == "paste under connector J1 on the front side" and "could not be read" in n["reason"]
+                  for n in unreadable["not_checked"]))
+    (fab3 / "board-F_Paste.gbr").unlink()
+    absent = layer.audit_layers(fab3, names_of(fab3), [], ["J1"], [], one_via)
+    check("a package with no front paste layer fails a pin-in-paste connector",
+          "no front paste layer in the package: no paste aperture under connector J1 pad 1"
+          in "\n".join(absent["problems"]))
+    fab4 = make_layer_fab(tmp.parent / f"layer-fab-nolayers-{len(failures)}")
+    for name in ("board-F_Paste.gbr", "board-F_Mask.gbr"):
+        (fab4 / name).unlink()
+    bare = layer.audit_layers(fab4, names_of(fab4), [], ["J1"], ["U1"], one_via)
+    check("with board data but no readable paste or mask layer nothing is assumed",
+          bare["problems"] == [] and bare["warnings"] == []
+          and any(n["check"] == "paste and via positions" and "no paste or solder-mask layer" in n["reason"]
+                  for n in bare["not_checked"]))
+
+    only_rule = layer.audit_layers(fab, names_of(fab), [], [], ["U1", "U9"], one_via)
+    check("a no-paste module that is not on the board is noted and the others still run",
+          "paste aperture under module U1 on pad 1" in "\n".join(only_rule["problems"])
+          and any("U9 is listed in no_paste_refs but is not on the board" in n for n in only_rule["notes"]))
+    warned = layer.audit_layers(fab, names_of(fab), [], [], ["U1"], one_via)
+    check("an exposed via under a no-paste module is a warning",
+          "exposed via under module U1" in "\n".join(warned["warnings"]))
+    broken_yard = dict(one_via, courtyard_errors={"U1": "the footprint has no courtyard shape"})
+    yard = layer.audit_layers(fab, names_of(fab), ["U1"], [], [], broken_yard)
+    check("a courtyard that cannot be read is listed as not checked",
+          any(n["check"] == "exposed vias under U1" for n in yard["not_checked"]))
+
 
 def test_package_with_layers(tmp):
     fab = tmp / "layer-fab-pkg"

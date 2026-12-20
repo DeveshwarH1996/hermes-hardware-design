@@ -39,7 +39,9 @@ KICAD_VERIFY_SCHEMA = {
         "directory (required files, BOM/CPL exclusions, placeholders, zip match) "
         "and parses its drill, paste and mask layers (hole sizes and plating, "
         "paste apertures, exposed vias). Returns measured results and never "
-        "suppresses findings."
+        "suppresses findings. Its complete field is false when a file or check "
+        "could not be done; pass true with complete false is not a verified "
+        "package."
     ),
     "parameters": {
         "type": "object",
@@ -232,11 +234,15 @@ def board_geometry(pcb, pythons=PCBNEW_PYTHONS):
 
 
 PCBNEW_LAYER_PROBE = r'''
-import json, pcbnew, sys
+import json, math, pcbnew, sys
 b = pcbnew.LoadBoard(sys.argv[1])
 refs = set(json.loads(sys.argv[2]))
 def mm(v):
     return round(v / 1e6, 4)
+def half_extents(w, h, degrees):
+    angle = math.radians(degrees)
+    return round((abs(w * math.cos(angle)) + abs(h * math.sin(angle))) / 2, 4), \
+        round((abs(w * math.sin(angle)) + abs(h * math.cos(angle))) / 2, 4)
 attrs = {pcbnew.PAD_ATTRIB_PTH: "thru_hole", pcbnew.PAD_ATTRIB_NPTH: "np_thru_hole", pcbnew.PAD_ATTRIB_SMD: "smd"}
 pads, yards, yard_errors = [], {}, {}
 for fp in b.GetFootprints():
@@ -244,9 +250,10 @@ for fp in b.GetFootprints():
     side = "back" if fp.GetLayer() == pcbnew.B_Cu else "front"
     for pad in fp.Pads():
         try:
-            size = pad.GetSize()
-        except TypeError:
+            # KiCad 9 takes a layer argument for the size; KiCad 8 does not.
             size = pad.GetSize(pcbnew.F_Cu)
+        except Exception:
+            size = pad.GetSize()
         layer = None
         if pad.IsOnLayer(pcbnew.F_Cu) and not pad.IsOnLayer(pcbnew.B_Cu):
             layer = "F.Cu"
@@ -268,6 +275,10 @@ for fp in b.GetFootprints():
                 yard_errors[ref] = "the footprint has no courtyard shape"
         except Exception as exc:
             yard_errors[ref] = str(exc)[:200]
+boxes = {}
+for index, p in enumerate(pads):
+    half_w, half_h = half_extents(p["w"], p["h"], p["rot"])
+    boxes[index] = (p["x"] - half_w, p["y"] - half_h, p["x"] + half_w, p["y"] + half_h)
 vias = []
 for t in b.GetTracks():
     if isinstance(t, pcbnew.PCB_VIA):
@@ -279,11 +290,11 @@ for t in b.GetTracks():
         point = t.GetPosition()
         x, y = mm(point.x), mm(point.y)
         vias.append({
-            "x": x, "y": y, "size": mm(t.GetWidth(t.TopLayer())), "drill": mm(t.GetDrill()),
+            "x": x, "y": y, "drill": mm(t.GetDrill()),
             "mask_sides": sides,
             "inside": sorted(ref for ref, poly in yards.items() if poly.Contains(point)),
-            "in_pads": sorted({p["ref"] for p in pads if p["ref"] in refs and p["w"] and p["h"] and
-                               abs(p["x"] - x) <= p["w"] / 2 and abs(p["y"] - y) <= p["h"] / 2}),
+            "in_pads": sorted({p["ref"] for index, p in enumerate(pads) if p["ref"] in refs and p["w"] and p["h"]
+                               and boxes[index][0] <= x <= boxes[index][2] and boxes[index][1] <= y <= boxes[index][3]}),
         })
 print(json.dumps({"pads": pads, "vias": vias, "courtyard_errors": yard_errors}))
 '''
@@ -358,7 +369,7 @@ def _audit_package_layers(fab, files, exclude_refs, pin_in_paste_refs, no_paste_
             board_file = board_file.resolve()
             info["file"] = str(board_file)
             if board_file.is_file():
-                refs = sorted(set(exclude_refs) | set(pin_in_paste_refs))
+                refs = sorted(set(exclude_refs) | set(pin_in_paste_refs) | set(no_paste_refs))
                 data = board_layer_data(board_file, refs)
                 if "error" in data:
                     info["error"] = data["error"]
