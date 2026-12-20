@@ -159,8 +159,9 @@ Three lists carry the outcome:
   size with no drill tool, no paste on a pad of a connector listed in
   `pin_in_paste_refs` (through-hole pads included), or paste on a pad of a
   module listed in `no_paste_refs`.
-- `warnings` are measurements that may also be a deliberate choice: paste or
-  an exposed via under a module listed in `exclude_refs`.
+- `warnings` are measurements that may also be a deliberate choice: paste
+  under a module listed in `exclude_refs`, or an exposed via under a module
+  listed in `exclude_refs` or `no_paste_refs`.
 - `not_checked` lists every file or check that could not be done, with its
   reason. The result's `complete` field is then `false`. A file the parser does
   not understand lands there. It never counts as a defect.

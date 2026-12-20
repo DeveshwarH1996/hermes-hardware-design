@@ -588,6 +588,22 @@ def test_layer_audit(tmp):
     yard = layer.audit_layers(fab, names_of(fab), ["U1"], [], [], broken_yard)
     check("a courtyard that cannot be read is listed as not checked",
           any(n["check"] == "exposed vias under U1" for n in yard["not_checked"]))
+    pin_only = layer.audit_layers(fab, names_of(fab), [], ["J1"], [], broken_yard)
+    check("a courtyard that matters only for pin-in-paste does not mark the audit incomplete",
+          not any("exposed vias under" in n["check"] for n in pin_only["not_checked"]))
+
+    fab5 = make_layer_fab(tmp.parent / f"layer-fab-renamed-{len(failures)}")
+    (fab5 / "board-F_Paste.gbr").rename(fab5 / "toppaste.gbr")
+    renamed = layer.audit_layers(fab5, names_of(fab5), [], ["J1"], [], one_via)
+    check("a readable paste layer with another file name is used",
+          renamed["paste_layers"]["paste_front"]["file"] == "toppaste.gbr"
+          and "no paste aperture under connector J1 pad 2" in "\n".join(renamed["problems"]))
+    (fab5 / "toppaste.gbr").write_text("%TF.FileFunction,Paste,Top*%\nD03*\n")
+    renamed_broken = layer.audit_layers(fab5, names_of(fab5), [], ["J1"], [], one_via)
+    check("an unreadable paste layer with another file name is not a missing paste",
+          renamed_broken["problems"] == []
+          and any(n["file"] == "toppaste.gbr" and n["role"] == "paste_front" for n in renamed_broken["not_checked"])
+          and any(n["check"] == "paste under connector J1 on the front side" for n in renamed_broken["not_checked"]))
 
 
 def test_package_with_layers(tmp):

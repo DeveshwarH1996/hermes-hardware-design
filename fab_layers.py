@@ -210,15 +210,23 @@ def _aperture_size(shape, params, scale):
 def parse_gerber(text):
     """Summarise one Gerber layer: file function, apertures and flashes."""
     text = text.replace("\r", "")
+    function = GERBER_FUNCTION_RE.search(text)
+    kind, side = (function.group(1).lower(), (function.group(2) or "").lower()) if function else ("", "")
+
+    def failure(reason):
+        # The file function is kept even on failure, so a layer can still be
+        # recognised as paste or mask and be reported as not checked.
+        return {"parsed": False, "reason": reason, "file_function": kind, "side": side}
+
     if "%MOMM" in text:
         units, scale = "mm", 1.0
     elif "%MOIN" in text:
         units, scale = "inch", 25.4
     else:
-        return {"parsed": False, "reason": "the file does not declare its units (%MOMM or %MOIN)"}
+        return failure("the file does not declare its units (%MOMM or %MOIN)")
     fmt = GERBER_FORMAT_RE.search(text)
     if fmt and fmt.group(2) == "I":
-        return {"parsed": False, "reason": "incremental coordinates (%FSAI) are not supported"}
+        return failure("incremental coordinates (%FSAI) are not supported")
     apertures = {}
     for match in GERBER_APERTURE_RE.finditer(text):
         dcode, shape = int(match.group(1)), match.group(2)
@@ -233,7 +241,6 @@ def parse_gerber(text):
         mode = "leading" if fmt.group(1) in ("", "L") else "trailing"
         return _scaled_number(raw, scale, mode, int(fmt.group(3)), int(fmt.group(4)))
 
-    function = GERBER_FUNCTION_RE.search(text)
     flashes, draws, current, polarity = [], 0, None, "D"
     x = y = 0.0
     try:
@@ -271,13 +278,12 @@ def parse_gerber(text):
                 elif code == 1:
                     draws += 1
     except ValueError as exc:
-        return {"parsed": False, "reason": str(exc)}
+        return failure(str(exc))
     unsupported = [label for label, found in (
         ("step and repeat (%SR)", "%SR" in text),
         ("block apertures (%AB)", "%AB" in text),
         ("regions (G36)", bool(re.search(r"(?m)^G0?36\b", text))),
     ) if found]
-    kind, side = (function.group(1).lower(), (function.group(2) or "").lower()) if function else ("", "")
     return {
         "parsed": True,
         "units": units,
@@ -439,8 +445,10 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
                                     "reason": f"could not be read ({exc})"})
             continue
         if not parsed["parsed"]:
-            if _looks_like_layer(name):
-                not_checked.append({"file": name, "check": "paste or mask layer", "reason": parsed["reason"]})
+            role = layer_role(name, parsed)
+            if role or _looks_like_layer(name):
+                not_checked.append({"file": name, "check": "paste or mask layer", "reason": parsed["reason"],
+                                    "role": role})
             continue
         role = layer_role(name, parsed)
         if role:
@@ -461,7 +469,7 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
         else:
             paste_state[side] = "checked"
     for entry in not_checked:
-        name_role = layer_role(entry.get("file") or "", {"file_function": "", "side": ""})
+        name_role = entry.get("role") or layer_role(entry.get("file") or "", {"file_function": "", "side": ""})
         if name_role and name_role.startswith("paste"):
             side = name_role.split("_")[1]
             paste_state[side] = "present"
@@ -596,7 +604,7 @@ def audit_layers(fab, names, exclude_refs=(), pin_in_paste_refs=(), no_paste_ref
         geometric["reason"] = "no paste or mask layer"
     for ref, error in ((board or {}).get("courtyard_errors") or {}).items():
         notes.append(f"courtyard of {ref} could not be read: {error}")
-        if geometric["checked"]:
+        if geometric["checked"] and ref in set(exclude_refs) | set(no_paste_refs):
             not_checked.append({"check": f"exposed vias under {ref}",
                                  "reason": f"courtyard could not be read: {error}"})
 

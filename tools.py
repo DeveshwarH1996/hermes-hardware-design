@@ -234,24 +234,21 @@ def board_geometry(pcb, pythons=PCBNEW_PYTHONS):
 
 
 PCBNEW_LAYER_PROBE = r'''
-import json, math, pcbnew, sys
+import json, pcbnew, sys
 b = pcbnew.LoadBoard(sys.argv[1])
 refs = set(json.loads(sys.argv[2]))
 def mm(v):
     return round(v / 1e6, 4)
-def half_extents(w, h, degrees):
-    angle = math.radians(degrees)
-    return round((abs(w * math.cos(angle)) + abs(h * math.sin(angle))) / 2, 4), \
-        round((abs(w * math.sin(angle)) + abs(h * math.cos(angle))) / 2, 4)
 attrs = {pcbnew.PAD_ATTRIB_PTH: "thru_hole", pcbnew.PAD_ATTRIB_NPTH: "np_thru_hole", pcbnew.PAD_ATTRIB_SMD: "smd"}
-pads, yards, yard_errors = [], {}, {}
+pads, wanted_pads, yards, yard_errors = [], [], {}, {}
 for fp in b.GetFootprints():
     ref = fp.GetReference()
     side = "back" if fp.GetLayer() == pcbnew.B_Cu else "front"
     for pad in fp.Pads():
         try:
-            # KiCad 9 takes a layer argument for the size; KiCad 8 does not.
-            size = pad.GetSize(pcbnew.F_Cu)
+            # KiCad 9 takes a layer and a pad stack can differ per side; KiCad
+            # 8 has no argument.
+            size = pad.GetSize(pcbnew.B_Cu if side == "back" else pcbnew.F_Cu)
         except Exception:
             size = pad.GetSize()
         layer = None
@@ -265,6 +262,8 @@ for fp in b.GetFootprints():
             "w": mm(size.x), "h": mm(size.y), "rot": pad.GetOrientationDegrees(),
             "attr": attrs.get(pad.GetAttribute(), "other"), "layer": layer,
         })
+        if ref in refs:
+            wanted_pads.append((ref, pad))
     if ref in refs:
         yard = pcbnew.B_CrtYd if fp.GetLayer() == pcbnew.B_Cu else pcbnew.F_CrtYd
         try:
@@ -275,10 +274,6 @@ for fp in b.GetFootprints():
                 yard_errors[ref] = "the footprint has no courtyard shape"
         except Exception as exc:
             yard_errors[ref] = str(exc)[:200]
-boxes = {}
-for index, p in enumerate(pads):
-    half_w, half_h = half_extents(p["w"], p["h"], p["rot"])
-    boxes[index] = (p["x"] - half_w, p["y"] - half_h, p["x"] + half_w, p["y"] + half_h)
 vias = []
 for t in b.GetTracks():
     if isinstance(t, pcbnew.PCB_VIA):
@@ -293,8 +288,7 @@ for t in b.GetTracks():
             "x": x, "y": y, "drill": mm(t.GetDrill()),
             "mask_sides": sides,
             "inside": sorted(ref for ref, poly in yards.items() if poly.Contains(point)),
-            "in_pads": sorted({p["ref"] for index, p in enumerate(pads) if p["ref"] in refs and p["w"] and p["h"]
-                               and boxes[index][0] <= x <= boxes[index][2] and boxes[index][1] <= y <= boxes[index][3]}),
+            "in_pads": sorted({ref for ref, pad in wanted_pads if pad.HitTest(point)}),
         })
 print(json.dumps({"pads": pads, "vias": vias, "courtyard_errors": yard_errors}))
 '''
