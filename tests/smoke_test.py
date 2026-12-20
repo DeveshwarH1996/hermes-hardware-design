@@ -133,9 +133,9 @@ def test_geometry_probe(tmp):
     os.environ["TMPDIR"] = str(shared)  # the directory the old probe wrote its script into
     tools._run = fake_run
     try:
-        result = tools.board_geometry(board)
+        result = tools.board_geometry(board, pythons=["/usr/bin/python3", "python3"], bindings="")
         check("probe goes on the command line in isolated mode",
-              calls == [["/usr/bin/python3", "-I", "-c", tools.PCBNEW_PROBE, str(board)]])
+              calls == [["/usr/bin/python3", "-I", "-c", tools.PCBNEW_PROBE, str(board), ""]])
         check("probe output parsed", result["vias"] == 2)
         check("no script written to the shared temp directory", not any(shared.iterdir()))
     finally:
@@ -152,7 +152,7 @@ def test_geometry_probe(tmp):
     calls.clear()
     tools._run = failing_run
     try:
-        result = tools.board_geometry(board)
+        result = tools.board_geometry(board, pythons=["/usr/bin/python3", "python3"], bindings="")
     finally:
         tools._run = real_run
     check("both interpreters are tried, each in isolated mode",
@@ -657,6 +657,149 @@ def test_package_with_layers(tmp):
           and not any(("module" in p or "connector" in p or "drill tool" in p) for p in result["problems"]))
 
 
+def test_kicad_python_discovery(tmp):
+    root = tmp / f"kicad-install-{len(failures)}"
+    (root / "bin").mkdir(parents=True)
+    (root / "pathbin").mkdir(parents=True)
+    for name in ("bin/kicad-cli", "bin/python3", "pathbin/python3", "other-python"):
+        (root / name).write_text("#!/bin/sh\n")
+        (root / name).chmod(0o755)
+    saved = os.environ.get("PATH"), os.environ.get("KICAD_PYTHON"), os.environ.get("KICAD_PCBNEW_PATH")
+    try:
+        os.environ["PATH"] = f"{root / 'pathbin'}:{root / 'bin'}"
+        os.environ.pop("KICAD_PYTHON", None)
+        os.environ.pop("KICAD_PCBNEW_PATH", None)
+        cli = tools._kicad_cli()
+        check("kicad-cli is found and resolved", cli == (root / "bin" / "kicad-cli").resolve())
+        found = tools.kicad_python_candidates(cli)
+        check("the Python next to kicad-cli is tried first",
+              found[0][0] == "bundled with kicad-cli" and found[0][1].endswith("/bin/python3"))
+        check("the system and PATH interpreters follow without repeats",
+              [source for source, _path in found[1:]] == ["system", "on PATH"] and len(found) == 3)
+        os.environ["KICAD_PYTHON"] = str(root / "other-python")
+        check("KICAD_PYTHON leads the list",
+              tools.kicad_python_candidates(cli)[0] == ("KICAD_PYTHON", str(root / "other-python")))
+        os.environ["KICAD_PYTHON"] = str(root / "missing-python")
+        check("a KICAD_PYTHON that is not a file is skipped", tools.kicad_python_candidates(cli) == found)
+        os.environ.pop("KICAD_PYTHON", None)
+
+        check("no bindings directory without pcbnew.py", tools.pcbnew_bindings_dir(cli) is None)
+        dist = root / "lib" / "python3" / "dist-packages"
+        dist.mkdir(parents=True)
+        (dist / "pcbnew.py").write_text("")
+        check("bindings inside the KiCad install are found", tools.pcbnew_bindings_dir(cli) == dist)
+        (root / "elsewhere").mkdir()
+        (root / "elsewhere" / "pcbnew.py").write_text("")
+        os.environ["KICAD_PCBNEW_PATH"] = str(root / "elsewhere")
+        check("KICAD_PCBNEW_PATH is used first", tools.pcbnew_bindings_dir(cli) == root / "elsewhere")
+        os.environ["KICAD_PCBNEW_PATH"] = str(root / "nowhere")
+        check("a KICAD_PCBNEW_PATH without pcbnew.py is ignored",
+              tools.pcbnew_bindings_dir(cli) == dist)
+    finally:
+        for name, value in zip(("PATH", "KICAD_PYTHON", "KICAD_PCBNEW_PATH"), saved):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def test_geometry_uses_discovery(tmp):
+    board = tmp / "demo.kicad_pcb"
+    board.write_text("(kicad_pcb)\n")
+    bindings = tmp / f"bindings-{len(failures)}"
+    bindings.mkdir()
+    calls = []
+
+    def fake_run(cmd, cwd=None, timeout=300):
+        calls.append(cmd)
+        return 0, json.dumps({"footprints": 1, "tracks": 0, "vias": 0, "via_sizes": [], "zones": []}), ""
+
+    real = tools._run, tools.kicad_python_candidates, tools.pcbnew_bindings_dir
+    tools._run, tools.kicad_python_candidates, tools.pcbnew_bindings_dir = fake_run, (
+        lambda kicad_cli=None: [("test", sys.executable)]), (lambda kicad_cli=None: bindings)
+    try:
+        result = tools.board_geometry(board)
+    finally:
+        tools._run, tools.kicad_python_candidates, tools.pcbnew_bindings_dir = real
+    check("the discovered interpreter and bindings directory are used",
+          calls == [[sys.executable, "-I", "-c", tools.PCBNEW_PROBE, str(board), str(bindings)]])
+    check("the result names where the bindings came from",
+          result["pcbnew_python"] == sys.executable and result["pcbnew_bindings_dir"] == str(bindings)
+          and result["pcbnew_python_source"] == "test" and "earlier_attempts" not in result)
+
+    def failing_first(cmd, cwd=None, timeout=300):
+        if cmd[0] == sys.executable:
+            return 1, "", "ModuleNotFoundError: No module named 'pcbnew'"
+        return 0, json.dumps({"footprints": 1, "tracks": 0, "vias": 0, "via_sizes": [], "zones": []}), ""
+
+    tools._run = failing_first
+    tools.kicad_python_candidates = lambda kicad_cli=None: [("test", sys.executable), ("system", "/usr/bin/python3")]
+    try:
+        result = tools.board_geometry(board)
+    finally:
+        tools._run, tools.kicad_python_candidates, tools.pcbnew_bindings_dir = real
+    check("a failed first interpreter is reported when a later one works",
+          result["pcbnew_python"] == "/usr/bin/python3" and result["pcbnew_python_source"] == "system"
+          and result["earlier_attempts"][0]["python"] == sys.executable)
+
+
+def test_explicit_bindings_path(tmp):
+    fake = tmp / f"fake-bindings-{len(failures)}"
+    fake.mkdir()
+    (fake / "pcbnew.py").write_text("import sys\nprint('EXPLICIT_PCBNEW_LOADED')\nsys.exit(7)\n")
+    board = tmp / "demo.kicad_pcb"
+    board.write_text("(kicad_pcb)\n")
+    seen = []
+    real_run = tools._run
+
+    def recording_run(cmd, cwd=None, timeout=300):
+        out = real_run(cmd, cwd=cwd, timeout=timeout)
+        seen.append((cmd, out))
+        return out
+
+    tools._run = recording_run
+    try:
+        tools.board_geometry(board, pythons=[sys.executable], bindings=fake)
+        explicit = [out for cmd, out in seen if cmd[-1] == str(fake)]
+        tools.board_geometry(board, pythons=[sys.executable], bindings="")
+        default = [out for cmd, out in seen if cmd[-1] == ""]
+    finally:
+        tools._run = real_run
+    check("an explicit bindings directory is used by the probe",
+          len(explicit) == 1 and "EXPLICIT_PCBNEW_LOADED" in explicit[0][1])
+    check("without it the probe stays isolated",
+          len(default) == 1 and "EXPLICIT_PCBNEW_LOADED" not in default[0][1] + default[0][2])
+
+
+def test_version_warning():
+    real = tools._run
+
+    def mixed(cmd, cwd=None, timeout=300):
+        if cmd[0] == "kicad-cli":
+            return 0, "KiCad 9.0.9\n", ""
+        return 0, json.dumps({"pcbnew_version": "8.0.8-x", "vias": 0}), ""
+
+    tools._run = mixed
+    try:
+        result = tools.board_geometry("demo.kicad_pcb", pythons=["/usr/bin/python3"], bindings="")
+    finally:
+        tools._run = real
+    check("a version gap between pcbnew and kicad-cli is reported",
+          "8.0.8" in result["version_warning"] and "9.0.9" in result["version_warning"])
+
+    def same(cmd, cwd=None, timeout=300):
+        if cmd[0] == "kicad-cli":
+            return 0, "9.0.9\n", ""
+        return 0, json.dumps({"pcbnew_version": "9.0.9-9.0.9~ubuntu", "vias": 0}), ""
+
+    tools._run = same
+    try:
+        result = tools.board_geometry("demo.kicad_pcb", pythons=["/usr/bin/python3"], bindings="")
+    finally:
+        tools._run = real
+    check("matching versions raise no warning", "version_warning" not in result)
+
+
 def main():
     tmp = Path(_tmp)
     test_export_gate(tmp)
@@ -666,6 +809,10 @@ def main():
     test_layer_parsers()
     test_layer_audit(tmp)
     test_package_with_layers(tmp)
+    test_kicad_python_discovery(tmp)
+    test_geometry_uses_discovery(tmp)
+    test_explicit_bindings_path(tmp)
+    test_version_warning()
     print()
     if failures:
         print(f"{len(failures)} test(s) failed: {failures}")

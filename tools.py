@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -182,7 +183,10 @@ def _count_by(items, key):
 
 
 PCBNEW_PROBE = r'''
-import json, pcbnew, sys
+import json, sys
+if len(sys.argv) > 2 and sys.argv[2]:
+    sys.path.append(sys.argv[2])
+import pcbnew
 b = pcbnew.LoadBoard(sys.argv[1])
 vias = [t for t in b.GetTracks() if isinstance(t, pcbnew.PCB_VIA)]
 tracks = [t for t in b.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)]
@@ -195,6 +199,7 @@ for z in b.Zones():
         "filled_area_mm2": round(z.GetFilledArea()/1e12, 2),
     })
 print(json.dumps({
+    "pcbnew_version": pcbnew.GetBuildVersion(),
     "footprints": len(list(b.GetFootprints())),
     "tracks": len(tracks),
     "vias": len(vias),
@@ -204,20 +209,134 @@ print(json.dumps({
 '''
 
 
-PCBNEW_PYTHONS = ("/usr/bin/python3", "python3")
+VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 
 
-def board_geometry(pcb, pythons=PCBNEW_PYTHONS):
-    # The probe text is passed on the interpreter's command line in isolated
-    # mode (`-I`: no PYTHON* variables, no user site-packages, no working or
-    # script directory on the import path). No script file is written, so no
-    # other user can pre-create or swap the file that runs.
-    attempts = []
-    for python in pythons:
+def _kicad_cli():
+    """Absolute path of the installed kicad-cli, following symlinks."""
+    from shutil import which
+    found = which("kicad-cli")
+    if not found:
+        return None
+    try:
+        return Path(found).resolve()
+    except OSError:
+        return Path(found)
+
+
+def pcbnew_bindings_dir(kicad_cli=None):
+    """Directory holding the KiCad Python bindings (pcbnew.py), or None.
+
+    `KICAD_PCBNEW_PATH` names it directly. Otherwise the directory is taken from
+    the KiCad install that provides kicad-cli: its lib/python3/dist-packages,
+    where a nightly or self-built install keeps the bindings. A directory is
+    used only when it holds pcbnew.py.
+    """
+    guesses = []
+    explicit = os.environ.get("KICAD_PCBNEW_PATH")
+    if explicit:
+        guesses.append(Path(explicit).expanduser())
+    cli = _kicad_cli() if kicad_cli is None else kicad_cli
+    if cli is not None:
+        guesses.append(cli.parent.parent / "lib" / "python3" / "dist-packages")
+    for guess in guesses:
         try:
-            code, stdout, stderr = _run([python, "-I", "-c", PCBNEW_PROBE, str(pcb)], timeout=120)
+            if (guess / "pcbnew.py").is_file():
+                return guess
+        except OSError:
+            continue
+    return None
+
+
+def kicad_python_candidates(kicad_cli=None):
+    """(source, path) pairs of interpreters that may import pcbnew, best first.
+
+    1. `KICAD_PYTHON`: an interpreter the user knows can import pcbnew, for
+       example a virtual environment with the kicad-python package.
+    2. The Python bundled with the KiCad install that provides kicad-cli.
+    3. `/usr/bin/python3`, then `python3` found on PATH.
+    """
+    from shutil import which
+    cli = _kicad_cli() if kicad_cli is None else kicad_cli
+    found, seen = [], set()
+
+    def add(source, path):
+        if not path:
+            return
+        path = str(Path(path).expanduser())
+        try:
+            if Path(path).is_file() and path not in seen:
+                seen.add(path)
+                found.append((source, path))
+        except OSError:
+            pass
+
+    add("KICAD_PYTHON", os.environ.get("KICAD_PYTHON"))
+    if cli is not None:
+        folders = [cli.parent]
+        if sys.platform == "darwin":
+            folders.append(cli.parent.parent / "Frameworks" / "Python.framework"
+                           / "Versions" / "Current" / "bin")
+        for folder in folders:
+            for name in ("python3", "python.exe", "pythonw.exe", "python"):
+                add("bundled with kicad-cli", folder / name)
+    add("system", "/usr/bin/python3")
+    add("on PATH", which("python3"))
+    return found
+
+
+def _version_warning(pcbnew_version):
+    """A warning when the bindings and kicad-cli come from different KiCad
+    versions, so the geometry may not describe the board the DRC run used."""
+    if not pcbnew_version:
+        return None
+    try:
+        code, out, _err = _run(["kicad-cli", "version"], timeout=30)
+    except Exception:
+        return None
+    theirs = VERSION_RE.search(out) if code == 0 else None
+    mine = VERSION_RE.search(str(pcbnew_version))
+    if not theirs or not mine:
+        return None
+    if (mine.group(1), mine.group(2)) == (theirs.group(1), theirs.group(2)):
+        return None
+    return (f"geometry comes from pcbnew {mine.group(0)} but kicad-cli is {theirs.group(0)}: "
+            "the counts may describe a different KiCad build than the DRC run")
+
+
+def board_geometry(pcb, pythons=None, bindings=None):
+    """Board counts read through the KiCad Python bindings (pcbnew).
+
+    Without `pythons`, the interpreters come from `kicad_python_candidates`.
+    `bindings` is a directory holding pcbnew.py, passed to the probe as an
+    explicit last import path; it comes from `pcbnew_bindings_dir` when not
+    given, and an empty string means none.
+
+    The probe text is passed on the interpreter's command line in isolated mode
+    (`-I`: no PYTHON* variables, no user site-packages, no working or script
+    directory on the import path). No script file is written, so no other user
+    can pre-create or swap the file that runs.
+    """
+    interpreters = [(None, str(p)) for p in pythons] if pythons is not None \
+        else kicad_python_candidates()
+    bindings_dir = pcbnew_bindings_dir() if bindings is None else (bindings or None)
+    attempts = []
+    for source, python in interpreters:
+        try:
+            code, stdout, stderr = _run(
+                [python, "-I", "-c", PCBNEW_PROBE, str(pcb), str(bindings_dir or "")], timeout=120)
             if code == 0:
-                return json.loads(stdout.strip().splitlines()[-1])
+                result = json.loads(stdout.strip().splitlines()[-1])
+                result["pcbnew_python"] = python
+                result["pcbnew_python_source"] = source or "given"
+                if attempts:
+                    result["earlier_attempts"] = attempts
+                if bindings_dir:
+                    result["pcbnew_bindings_dir"] = str(bindings_dir)
+                warning = _version_warning(result.get("pcbnew_version"))
+                if warning:
+                    result["version_warning"] = warning
+                return result
             attempts.append({"python": python, "exit_code": code, "stderr": stderr.strip()[-300:]})
         except Exception as exc:  # interpreter missing, timed out, or output was not JSON
             attempts.append({"python": python, "error": f"{type(exc).__name__}: {exc}"[:300]})
@@ -225,16 +344,22 @@ def board_geometry(pcb, pythons=PCBNEW_PYTHONS):
         "error": "pcbnew probe unavailable (need a Python with KiCad bindings)",
         "attempts": attempts,
     }
-    if any("No module named" in a.get("stderr", "") + a.get("error", "") for a in attempts):
+    if not interpreters:
+        result["hint"] = "no Python interpreter was found on this machine"
+    elif any("No module named" in a.get("stderr", "") + a.get("error", "") for a in attempts):
         result["hint"] = (
             "Each interpreter ran in isolated mode (-I), which ignores PYTHONPATH and the user "
-            "site directory. A pcbnew installed only there is not found."
+            "site directory. To use a pcbnew installed elsewhere, set KICAD_PYTHON to an "
+            "interpreter that can import it, or KICAD_PCBNEW_PATH to the directory holding pcbnew.py."
         )
     return result
 
 
 PCBNEW_LAYER_PROBE = r'''
-import json, pcbnew, sys
+import json, sys
+if len(sys.argv) > 3 and sys.argv[3]:
+    sys.path.append(sys.argv[3])
+import pcbnew
 b = pcbnew.LoadBoard(sys.argv[1])
 refs = set(json.loads(sys.argv[2]))
 def mm(v):
@@ -294,19 +419,27 @@ print(json.dumps({"pads": pads, "vias": vias, "courtyard_errors": yard_errors}))
 '''
 
 
-def board_layer_data(pcb, refs=(), pythons=PCBNEW_PYTHONS):
+def board_layer_data(pcb, refs=(), pythons=None, bindings=None):
     """Pads, vias and courtyards of the board, read through the pcbnew API.
 
-    Runs the probe the same isolated way as `board_geometry` and reports each
+    Runs the probe the same isolated way as `board_geometry`, chooses the
+    interpreters and the bindings directory the same way, and reports each
     interpreter tried when none of them has the KiCad bindings."""
     attempts = []
     wanted = sorted({str(r) for r in refs})
-    for python in pythons:
+    interpreters = [(None, str(p)) for p in pythons] if pythons is not None \
+        else kicad_python_candidates()
+    bindings_dir = pcbnew_bindings_dir() if bindings is None else (bindings or None)
+    for source, python in interpreters:
         try:
             code, stdout, stderr = _run(
-                [python, "-I", "-c", PCBNEW_LAYER_PROBE, str(pcb), json.dumps(wanted)], timeout=120)
+                [python, "-I", "-c", PCBNEW_LAYER_PROBE, str(pcb), json.dumps(wanted),
+                 str(bindings_dir or "")], timeout=120)
             if code == 0:
-                return json.loads(stdout.strip().splitlines()[-1])
+                result = json.loads(stdout.strip().splitlines()[-1])
+                result["pcbnew_python"] = python
+                result["pcbnew_python_source"] = source or "given"
+                return result
             attempts.append({"python": python, "exit_code": code, "stderr": stderr.strip()[-300:]})
         except Exception as exc:  # interpreter missing, timed out, or output was not JSON
             attempts.append({"python": python, "error": f"{type(exc).__name__}: {exc}"[:300]})
