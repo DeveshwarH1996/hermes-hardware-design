@@ -379,6 +379,10 @@ def _run_probe(probe, pcb, extra, pythons, bindings, error):
     """
     interpreters = [("given", str(p)) for p in pythons] if pythons is not None \
         else kicad_python_candidates()
+    note = None
+    given = os.environ.get("KICAD_PCBNEW_PATH")
+    if given and bindings is None and explicit_bindings_dir() is None:
+        note = f"KICAD_PCBNEW_PATH is set to {given!r}, which has no pcbnew.py, so it was not used"
     attempts = []
     for source, python in interpreters:
         prepend, append, explicit = _probe_paths(source, bindings)
@@ -403,11 +407,15 @@ def _run_probe(probe, pcb, extra, pythons, bindings, error):
                 warning = _version_warning(result.get("pcbnew_version"))
                 if warning:
                     result["version_warning"] = warning
+                if note:
+                    result["bindings_dir_note"] = note
                 return result
             attempts.append({"python": python, "exit_code": code, "stderr": stderr.strip()[-300:]})
         except Exception as exc:  # interpreter missing, timed out, or output was not JSON
             attempts.append({"python": python, "error": f"{type(exc).__name__}: {exc}"[:300]})
     result = {"error": error, "attempts": attempts}
+    if note:
+        result["bindings_dir_note"] = note
     if not interpreters:
         result["hint"] = "no Python interpreter was found on this machine"
     elif any("No module named" in a.get("stderr", "") + a.get("error", "") for a in attempts):
@@ -558,7 +566,19 @@ def _audit_package_layers(fab, files, exclude_refs, pin_in_paste_refs, no_paste_
                 data = board_layer_data(board_file, refs)
                 if "error" in data:
                     info["error"] = data["error"]
+                    # Keep why it failed and where the bindings would have
+                    # come from, so package mode reports what board mode does.
+                    for key in ("attempts", "hint", "bindings_dir_note"):
+                        if data.get(key):
+                            info[key] = data[key]
                     data = None
+                else:
+                    for key in ("pcbnew_python", "pcbnew_python_source", "pcbnew_file", "pcbnew_bindings_dir",
+                                "pcbnew_bindings_dir_appended", "bindings_dir_not_used", "version_warning",
+                                "earlier_attempts", "bindings_dir_note"):
+                        if key in data:
+                            info[key] = data[key]
+                    data = {key: data[key] for key in ("pads", "vias", "courtyard_errors") if key in data}
                 try:
                     newest_output = max((fab / name).stat().st_mtime for name in files)
                     if board_file.stat().st_mtime > newest_output + 1e-6:

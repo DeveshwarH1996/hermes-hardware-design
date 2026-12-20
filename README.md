@@ -83,7 +83,8 @@ One directory is added without a setting: `lib/python3/dist-packages` next to
 the `kicad-cli` that was found. It is offered last on the import path, and only
 to the Python that sits next to that `kicad-cli`, so it cannot shadow anything
 already installed. It is skipped, as is that Python, when it is not owned by
-you or root or can be written by others.
+you or root or can be written by others. On Windows the plugin cannot check
+owners, so it only skips programs found through a relative `PATH` entry.
 
 Finding KiCad's own Python on macOS and Windows is tracked in issue #2. That
 part is written but has not been tested on either system, so a report from

@@ -862,6 +862,62 @@ def test_version_warning():
     check("matching versions raise no warning", "version_warning" not in result)
 
 
+def test_package_reports_bindings_origin(tmp):
+    fab = tmp / f"layer-fab-origin-{len(failures)}"
+    fab.mkdir()
+    (fab / "README.md").write_text("demo")
+    board = tmp / "demo-origin.kicad_pcb"
+    board.write_text("(kicad_pcb)\n")
+    real_probe = tools.board_layer_data
+    provenance = {"pcbnew_python": "/usr/bin/python3", "pcbnew_python_source": "system",
+                  "pcbnew_file": "/usr/lib/python3/dist-packages/pcbnew.py",
+                  "version_warning": "the Python bindings are pcbnew 8.0.8 but kicad-cli is 9.0.9"}
+    tools.board_layer_data = lambda pcb, refs=(): dict(FAKE_BOARD, **provenance)
+    try:
+        result = tools.verify_package(fab, [], [], board=board)
+    finally:
+        tools.board_layer_data = real_probe
+    check("package mode reports which Python and bindings file were used",
+          result["board"]["pcbnew_python"] == "/usr/bin/python3"
+          and result["board"]["pcbnew_file"] == "/usr/lib/python3/dist-packages/pcbnew.py"
+          and result["board"]["version_warning"] == provenance["version_warning"])
+    failure = {"error": "board pad and via data unavailable",
+               "attempts": [{"python": "/x", "exit_code": 1, "stderr": "No module named 'pcbnew'"}],
+               "hint": "Each interpreter ran in isolated mode",
+               "bindings_dir_note": "KICAD_PCBNEW_PATH is set to '/nowhere', which has no pcbnew.py"}
+    tools.board_layer_data = lambda pcb, refs=(): dict(failure)
+    try:
+        result = tools.verify_package(fab, [], [], board=board)
+    finally:
+        tools.board_layer_data = real_probe
+    check("a failed probe in package mode keeps the attempts, the hint and the note",
+          result["board"]["error"] == failure["error"] and result["board"]["attempts"] == failure["attempts"]
+          and result["board"]["hint"] == failure["hint"]
+          and result["board"]["bindings_dir_note"] == failure["bindings_dir_note"])
+
+
+def test_bindings_path_note(tmp):
+    empty = tmp / f"empty-bindings-{len(failures)}"
+    empty.mkdir()
+    real_run, real_value = tools._run, os.environ.get("KICAD_PCBNEW_PATH")
+    try:
+        os.environ["KICAD_PCBNEW_PATH"] = str(empty)
+        tools._run = lambda cmd, cwd=None, timeout=300: (0, json.dumps({"vias": 0}), "")
+        unused = tools.board_geometry("demo.kicad_pcb", pythons=["/usr/bin/python3"])
+        (empty / "pcbnew.py").write_text("")
+        used = tools.board_geometry("demo.kicad_pcb", pythons=["/usr/bin/python3"])
+    finally:
+        tools._run = real_run
+        if real_value is None:
+            os.environ.pop("KICAD_PCBNEW_PATH", None)
+        else:
+            os.environ["KICAD_PCBNEW_PATH"] = real_value
+    check("a KICAD_PCBNEW_PATH without pcbnew.py is reported as unused",
+          "was not used" in unused["bindings_dir_note"] and "pcbnew_bindings_dir" not in unused)
+    check("no note when the directory holds pcbnew.py",
+          "bindings_dir_note" not in used and used["pcbnew_bindings_dir"] == str(empty))
+
+
 def main():
     tmp = Path(_tmp)
     test_export_gate(tmp)
@@ -875,6 +931,8 @@ def main():
     test_geometry_uses_discovery(tmp)
     test_explicit_bindings_path(tmp)
     test_version_warning()
+    test_package_reports_bindings_origin(tmp)
+    test_bindings_path_note(tmp)
     print()
     if failures:
         print(f"{len(failures)} test(s) failed: {failures}")
