@@ -142,6 +142,27 @@ assembly BOM or CPL. Board-only `MH*` and `FID*` items are always excluded.
 `N/A` is deliberately not treated as a placeholder, because it is legitimate for
 owner-supplied parts.
 
+The audit also parses the fabrication outputs themselves:
+
+- **Drill files:** plated and non-plated holes are counted separately, with
+  slots, via drill sizes and the smallest plated hole. A via drill size on the
+  board that has no matching drill tool is reported.
+- **Paste layers:** aperture and flash counts per side, and the smallest
+  aperture. With the board, the audit reports paste under a hand-soldered module
+  (`exclude_refs`) and a missing paste aperture under a connector listed in
+  `pin_in_paste_refs`.
+- **Mask layers:** how many vias are exposed, meaning not covered by solder
+  mask, on each side, with their positions. An exposed via under a
+  hand-soldered module is reported.
+
+The position checks need the board the outputs came from and a Python with
+`pcbnew`. Pass it with `board=<file>`; without it, a board next to the fab
+directory is used. When the board cannot be read, the layers are still measured
+and the position checks are reported as skipped. A file that cannot be parsed
+is reported with the reason and never guessed. Positions follow KiCad's export
+convention, where Y is negated. If no aperture lines up with a board position,
+the position checks are skipped and reported as such.
+
 ## The export gate
 
 `pre_tool_call` watches terminal commands for:
