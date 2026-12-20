@@ -54,27 +54,42 @@ setup.
 
 ### Which KiCad setups work
 
-The plugin runs `kicad-cli` from `PATH`. For geometry checks it tries
-`/usr/bin/python3` and then `python3` from `PATH`, each in isolated mode, and it
-writes no script file.
+The plugin runs `kicad-cli` from `PATH`. For geometry checks it looks for a
+Python that can import the KiCad bindings (`pcbnew`): the interpreter named by
+`KICAD_PYTHON`, the Python bundled with the KiCad install that provides
+`kicad-cli`, then `/usr/bin/python3` and `python3` from `PATH`. Each runs in
+isolated mode and writes no script file.
 
 | Your setup | What does not work | What still works |
 | --- | --- | --- |
 | Linux with the distribution's KiCad 9 package | Nothing known. This is the setup the plugin was built and tested on. | All checks. |
-| Nightly or self-built KiCad, or `pcbnew` reachable only through `PYTHONPATH` | The geometry check reports "probe unavailable", because isolated mode ignores `PYTHONPATH`. | ERC, DRC with schematic parity and the package audit, as long as `kicad-cli` is on `PATH`. |
-| `pcbnew` installed under `~/.local` | The same, because isolated mode skips the user site directory. | The same. |
-| More than one KiCad build installed | The plugin does not compare the Python bindings with `kicad-cli`, so the geometry numbers can come from a different build than the DRC run. | All checks run. Compare the two versions yourself. |
-| macOS or Windows | KiCad normally does not put `kicad-cli` on `PATH`, so the tool is not offered until you add it. The geometry check does not work, because the Python bundled with KiCad is not tried. Neither system has been tested by this project. | The skills and the export gate. The other checks should work once `kicad-cli` is on `PATH`, but that is untested. |
+| Nightly or self-built KiCad, or `pcbnew` installed under `~/.local` | Not found by default: isolated mode ignores `PYTHONPATH` and the user site directory. Point at it with `KICAD_PYTHON` or `KICAD_PCBNEW_PATH` (see below). | ERC, DRC with schematic parity and the package audit, as long as `kicad-cli` is on `PATH`. |
+| More than one KiCad build installed | The geometry numbers can come from a different build than the DRC run. The plugin reports when the Python bindings and `kicad-cli` are different KiCad versions. | All checks run. |
+| macOS or Windows | KiCad normally does not put `kicad-cli` on `PATH`, so the tool is not offered until you add it. Once it is there, the plugin looks for the Python bundled with KiCad and honors `KICAD_PYTHON`. Neither system has been tested by this project. | The skills and the export gate. The other checks should work once `kicad-cli` is on `PATH`, but that is untested. |
 | Flatpak KiCad | `kicad-cli` is not on the host `PATH`, so the tool is not offered. Other packaged installs such as Snap are untested. | The skills and the export gate. |
 
 In every case the two skills load and the export gate still runs. It asks
 for approval before any fabrication export that has no clean DRC run on
 record.
 
-Support for the setups above is being investigated, and there is no release
-date yet. Two changes are being looked at, tracked in issue #2: finding the
-Python that ships with KiCad, and accepting an explicit path to the `pcbnew`
-bindings.
+Two environment settings point the plugin at bindings it cannot find by
+itself. `KICAD_PYTHON` is an interpreter that can import `pcbnew`, for example
+the Python inside a KiCad install the plugin does not find on its own.
+`KICAD_PCBNEW_PATH` is a directory that holds `pcbnew.py`; the code in it runs
+inside the probe. Both are choices you make, so the plugin does not question
+them. The probe itself still runs in isolated mode and writes no script file.
+
+One directory is added without a setting: `lib/python3/dist-packages` next to
+the `kicad-cli` that was found. It is offered last on the import path, and only
+to the Python that sits next to that `kicad-cli`, so it cannot shadow anything
+already installed. It is skipped, as is that Python, when it is not owned by
+you or root or can be written by others. On Windows the plugin cannot check
+owners, so it only skips programs found through a relative `PATH` entry.
+
+Finding KiCad's own Python on macOS and Windows is tracked in issue #2. That
+part is written but has not been tested on either system, so a report from
+someone with a Mac or a Windows machine is still needed. The plugin also does
+not search the standard install folders: `kicad-cli` has to be on `PATH` first.
 
 ### What the checks do not cover
 
